@@ -460,25 +460,49 @@ impl BpeTrainer {
 
         self.update_progress(&progress, self.vocab_size, "Compute merges");
         let mut merges: Vec<(Pair, u32)> = Vec::new();
+        let mut batch: Vec<(Pair, u32, positions::Positions)> = Vec::new();
         while word_to_id.len() < self.vocab_size {
-            let Some((pair, _)) = index.peek_certified() else {
-                break;
-            };
-            let tok = self.format_merge_token(pair, &id_to_word);
-            if let Some(&id) = word_to_id.get(tok.as_str())
-                && corpus.is_active(id)
-            {
-                index.retire();
-                return fallback::train_reuse(self, entries);
+            batch.clear();
+            let cap = 256.min(self.vocab_size - word_to_id.len());
+            while batch.len() < cap {
+                let Some((pair, _)) = index.peek_certified() else {
+                    break;
+                };
+                if !batch.is_empty()
+                    && (pair.0 == pair.1
+                        || batch
+                            .iter()
+                            .any(|&(p, _, _)| pair.0 == p.1 || pair.1 == p.0))
+                {
+                    break;
+                }
+                let tok = self.format_merge_token(pair, &id_to_word);
+                let existed = word_to_id.get(tok.as_str()).copied();
+                if !batch.is_empty() && existed.is_some() {
+                    break;
+                }
+                if let Some(id) = existed
+                    && corpus.is_active(id)
+                {
+                    index.retire();
+                    return fallback::train_reuse(self, entries);
+                }
+                let (id, existed) = self.intern_merge(pair, &mut word_to_id, &mut id_to_word)?;
+                let (_, pos) = index.pop_certified();
+                corpus.activate(pair, id);
+                merges.push((pair, id));
+                batch.push((pair, id, pos));
+                if pair.0 == pair.1 || existed {
+                    break;
+                }
             }
-            let (id, _) = self.intern_merge(pair, &mut word_to_id, &mut id_to_word)?;
-            let (_, pos) = index.pop_certified();
-            corpus.activate(pair, id);
-            merges.push((pair, id));
-            index.apply_rules(&mut corpus, &[(pair, id, pos)])?;
+            if batch.is_empty() {
+                break;
+            }
+            index.apply_rules(&mut corpus, &batch)?;
 
             if let Some(p) = &progress {
-                p.inc(1);
+                p.inc(batch.len() as u64);
             }
             self.emit_json_progress("Compute merges", merges.len(), self.vocab_size);
         }
@@ -788,6 +812,68 @@ mod tests {
                     .install(|| trainer.do_train(&cjk).unwrap());
                 assert_eq!(got.0, oracle.0, "vocab mismatch at {threads} threads");
                 assert_eq!(got.1, oracle.1, "merges mismatch at {threads} threads");
+            }
+        }
+    }
+
+    #[test]
+    fn batch_priority_prefix_matches_serial_oracle_across_seeds() {
+        use tk_encode::vocab::bucket_added_vocabulary::AddedToken;
+
+        for seed in 0..32u64 {
+            let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            let mut next_u32 = || {
+                state ^= state >> 12;
+                state ^= state << 25;
+                state ^= state >> 27;
+                (state.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 32) as u32
+            };
+            let alphabet = b"abcdef";
+            let mut wc = AHashMap::new();
+            for _ in 0..180 {
+                let len = (next_u32() % 11 + 1) as usize;
+                let s: String = (0..len)
+                    .map(|_| alphabet[(next_u32() as usize) % alphabet.len()] as char)
+                    .collect();
+                let w = u64::from(next_u32() % 7);
+                *wc.entry(CompactString::from(s)).or_default() += w;
+            }
+            let max_len = match seed % 3 {
+                0 => None,
+                1 => Some(4),
+                _ => Some(6),
+            };
+            let mut b = BpeTrainer::builder()
+                .min_frequency((seed % 2) + 1)
+                .vocab_size(60)
+                .max_token_length(max_len)
+                .special_tokens(vec![
+                    AddedToken::from("ab", true),
+                    AddedToken::from("cde", true),
+                ])
+                .show_progress(false);
+            if seed % 4 == 1 {
+                b = b.continuing_subword_prefix("##".into());
+            } else if seed % 4 == 2 {
+                b = b.end_of_word_suffix("</w>".into());
+            }
+            let trainer = b.build();
+            let entries: Vec<_> = wc.iter().map(|(w, &c)| (w.as_str(), c)).collect();
+            let expected = super::fallback::train_reuse(&trainer, &entries).unwrap();
+            for threads in [1, 4] {
+                let actual = rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .build()
+                    .unwrap()
+                    .install(|| trainer.do_train(&wc).unwrap());
+                assert_eq!(
+                    actual.0, expected.0,
+                    "seed {seed} vocab mismatch ({threads}t)"
+                );
+                assert_eq!(
+                    actual.1, expected.1,
+                    "seed {seed} merges mismatch ({threads}t)"
+                );
             }
         }
     }
