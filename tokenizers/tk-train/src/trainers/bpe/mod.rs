@@ -1,5 +1,7 @@
 #![allow(clippy::map_entry)]
 
+mod feed;
+
 #[cfg(feature = "parity-aware-bpe")]
 pub mod parity_trainer;
 mod word;
@@ -185,7 +187,7 @@ impl BpeTrainerBuilder {
             continuing_subword_prefix: self.config.continuing_subword_prefix,
             end_of_word_suffix: self.config.end_of_word_suffix,
             max_token_length: self.config.max_token_length,
-            words: AHashMap::new(),
+            words: feed::WordCounts::default(),
         }
     }
 }
@@ -242,7 +244,7 @@ pub struct BpeTrainer {
     /// An optional parameter to limit the max length of any single token
     pub max_token_length: Option<usize>,
 
-    words: AHashMap<CompactString, u64>,
+    words: feed::WordCounts,
 }
 
 impl Default for BpeTrainer {
@@ -326,15 +328,16 @@ impl BpeTrainer {
     }
 
     /// Compute the initial alphabet and limit it if relevant
-    fn compute_alphabet(
+    fn compute_alphabet<S: AsRef<str>>(
         &self,
-        wc: &AHashMap<CompactString, u64>,
+        wc: &[(S, u64)],
         w2id: &mut AHashMap<CompactString, u32>,
         id2w: &mut Vec<CompactString>,
     ) {
         // Compute the alphabet from seen words
         let mut alphabet: AHashMap<char, usize> = AHashMap::new();
         for (word, count) in wc {
+            let word = word.as_ref();
             for c in word.chars() {
                 *alphabet.entry(c).or_default() += *count as usize;
             }
@@ -380,9 +383,9 @@ impl BpeTrainer {
     }
 
     /// Tokenize words and add subwords to the vocabulary when relevant
-    fn tokenize_words(
+    fn tokenize_words<S: AsRef<str>>(
         &self,
-        wc: &AHashMap<CompactString, u64>,
+        wc: &[(S, u64)],
         w2id: &mut AHashMap<CompactString, u32>,
         id2w: &mut Vec<CompactString>,
         p: &Option<ProgressBar>,
@@ -391,6 +394,7 @@ impl BpeTrainer {
         let mut counts: Vec<u64> = Vec::with_capacity(wc.len());
 
         for (word, count) in wc {
+            let word = word.as_ref();
             let mut current_word = Word::new();
             counts.push(*count);
 
@@ -474,7 +478,13 @@ impl BpeTrainer {
     /// WordPiece pieces, so building a `BPE` first -- merge tables and all -- would be work
     /// thrown away.
     pub fn train_vocab(&self) -> Result<(Vocab, Merges, Vec<AddedToken>)> {
-        self.do_train(&self.words)
+        self.train_slice(&self.words.0)
+    }
+    pub fn do_train_entries(
+        &self,
+        entries: Vec<(CompactString, u64)>,
+    ) -> Result<(Vocab, Merges, Vec<AddedToken>)> {
+        self.train_slice(&entries)
     }
 
     /// The runtime options a trained model is built with.
@@ -499,6 +509,13 @@ impl BpeTrainer {
     pub fn do_train(
         &self,
         word_counts: &AHashMap<CompactString, u64>,
+    ) -> Result<(Vocab, Merges, Vec<AddedToken>)> {
+        let entries: Vec<(&str, u64)> = word_counts.iter().map(|(w, &c)| (w.as_str(), c)).collect();
+        self.train_slice(&entries)
+    }
+    fn train_slice<S: AsRef<str>>(
+        &self,
+        word_counts: &[(S, u64)],
     ) -> Result<(Vocab, Merges, Vec<AddedToken>)> {
         let mut word_to_id: AHashMap<CompactString, u32> = AHashMap::with_capacity(self.vocab_size);
         let mut id_to_word: Vec<CompactString> = Vec::with_capacity(self.vocab_size);
@@ -680,7 +697,7 @@ impl Trainer for BpeTrainer {
 
     /// Train a BPE model
     fn train(&self, model: &mut BPE) -> Result<Vec<AddedToken>> {
-        let (vocab, merges, special_tokens) = self.do_train(&self.words)?;
+        let (vocab, merges, special_tokens) = self.train_vocab()?;
         let mut config = self.model_options();
         config.vocab = vocab;
         config.merges = merges;
@@ -699,28 +716,7 @@ impl Trainer for BpeTrainer {
         S: AsRef<str> + Send,
         F: Fn(&str) -> Result<Vec<String>> + Sync,
     {
-        let words: Result<AHashMap<CompactString, u64>> = iterator
-            .par_bridge()
-            .map(|sequence| {
-                let words = process(sequence.as_ref())?;
-                let mut map = AHashMap::new();
-                for word in words {
-                    *map.entry(CompactString::from(word)).or_default() += 1;
-                }
-                Ok(map)
-            })
-            .reduce(
-                || Ok(AHashMap::new()),
-                |acc, ws| {
-                    let mut acc = acc?;
-                    for (k, v) in ws? {
-                        *acc.entry(k).or_default() += v;
-                    }
-                    Ok(acc)
-                },
-            );
-
-        self.words = words?;
+        self.words = feed::count(iterator, &process)?;
         Ok(())
     }
 }
