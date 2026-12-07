@@ -1,7 +1,7 @@
 //! Exact `Word::merge` fallback for the rare case where a merge reuses an active ID.
 
-use super::BpeTrainer;
 use super::word::{WithFirstLastIterator, Word};
+use super::{BpeTrainer, intern_token};
 use ahash::AHashMap;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -18,63 +18,66 @@ pub(super) fn train_reuse<S: AsRef<str> + Sync>(
     for (text, count) in entries {
         let mut word = Word::new();
         for (first, last, c) in text.as_ref().chars().with_first_and_last() {
-            if let Some(id) = trainer.intern_initial_char(c, first, last, &mut buf, &mut w2id, &mut id2w)? {
+            if let Some(id) =
+                trainer.intern_initial_char(c, first, last, &mut buf, &mut w2id, &mut id2w)?
+            {
                 word.add(id, 1);
             }
         }
         words.push((word, *count));
     }
 
-    let (mut counts, mut dirty) = (AHashMap::<Pair, i64>::new(), AHashMap::<Pair, Vec<usize>>::new());
+    let (mut counts, mut dirty) = (
+        AHashMap::<Pair, i64>::new(),
+        AHashMap::<Pair, Vec<usize>>::new(),
+    );
+    let push_dirty = |dirty: &mut AHashMap<Pair, Vec<usize>>, p: Pair, wi: usize| {
+        let list = dirty.entry(p).or_default();
+        if list.last() != Some(&wi) {
+            list.push(wi);
+        }
+    };
     for (wi, (word, w)) in words.iter().enumerate() {
         for win in word.get_chars().windows(2) {
             let p = (win[0], win[1]);
             *counts.entry(p).or_default() += *w as i64;
-            let list = dirty.entry(p).or_default();
-            if list.last() != Some(&wi) {
-                list.push(wi);
-            }
+            push_dirty(&mut dirty, p, wi);
         }
     }
 
-    let (mut cohorts, mut queue) = (Vec::with_capacity(dirty.len()), BinaryHeap::with_capacity(dirty.len()));
-    let enqueue_dirty = |dirty: &mut AHashMap<Pair, Vec<usize>>, counts: &AHashMap<Pair, i64>, cohorts: &mut Vec<Vec<usize>>, queue: &mut BinaryHeap<_>| {
-        for (p, list) in dirty.drain() {
-            if counts[&p] > 0 {
-                let cid = cohorts.len() as u32;
-                cohorts.push(list);
-                queue.push((counts[&p] as u64, Reverse(p), Reverse(cid)));
-            }
-        }
-    };
-    enqueue_dirty(&mut dirty, &counts, &mut cohorts, &mut queue);
-
+    let (mut cohorts, mut queue) = (Vec::new(), BinaryHeap::new());
     let (max_len, mut merges) = (trainer.max_token_length.unwrap_or(usize::MAX), Vec::new());
     while w2id.len() < trainer.vocab_size {
-        let Some((cached, rev_pair, rev_cid)) = queue.pop() else { break };
-        let cur = counts[&rev_pair.0] as u64;
+        for (p, list) in dirty.drain() {
+            let c = counts[&p];
+            if c > 0 {
+                cohorts.push(list);
+                queue.push((c as u64, Reverse(p), Reverse(cohorts.len() as u32 - 1)));
+            }
+        }
+        let Some((cached, rp, rc)) = queue.pop() else {
+            break;
+        };
+        let cur = counts[&rp.0] as u64;
         if cached != cur {
-            queue.push((cur, rev_pair, rev_cid));
+            queue.push((cur, rp, rc));
             continue;
         }
         if cur < 1 || cur < trainer.min_frequency {
             break;
         }
-        let (id, _) = trainer.intern_merge(rev_pair.0, &mut w2id, &mut id2w)?;
-        merges.push((rev_pair.0, id));
-        for wi in std::mem::take(&mut cohorts[rev_cid.0 as usize]) {
+        let tok = trainer.format_merge_token(rp.0, &id2w);
+        let (id, _) = intern_token(&tok, &mut w2id, &mut id2w)?;
+        merges.push((rp.0, id));
+        for wi in std::mem::take(&mut cohorts[rc.0 as usize]) {
             let (word, w) = &mut words[wi];
-            for (p, d) in word.merge(rev_pair.0.0, rev_pair.0.1, id, max_len) {
+            for (p, d) in word.merge(rp.0.0, rp.0.1, id, max_len) {
                 *counts.entry(p).or_default() += i64::from(d) * (*w as i64);
                 if d > 0 {
-                    let list = dirty.entry(p).or_default();
-                    if list.last() != Some(&wi) {
-                        list.push(wi);
-                    }
+                    push_dirty(&mut dirty, p, wi);
                 }
             }
         }
-        enqueue_dirty(&mut dirty, &counts, &mut cohorts, &mut queue);
     }
     Ok(trainer.finish_parts(w2id, id2w, merges))
 }

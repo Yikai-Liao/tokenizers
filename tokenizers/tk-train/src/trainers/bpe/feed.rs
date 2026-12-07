@@ -20,7 +20,9 @@ pub(super) struct WordCounts(pub(super) Vec<(CompactString, u64)>);
 
 impl fmt::Debug for WordCounts {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_map().entries(self.0.iter().map(|(w, c)| (w, c))).finish()
+        f.debug_map()
+            .entries(self.0.iter().map(|(w, c)| (w, c)))
+            .finish()
     }
 }
 
@@ -85,8 +87,7 @@ where
         }
     };
 
-    let mut iter = iterator.fuse();
-    let mut singles = workers;
+    let (mut iter, mut singles) = (iterator.fuse(), workers);
     let batches = std::iter::from_fn(move || {
         let take = if singles > 0 { 1 } else { BATCH_SIZE };
         singles = singles.saturating_sub(1);
@@ -97,7 +98,12 @@ where
     batches
         .par_bridge()
         .try_fold(
-            || (CountMap::with_capacity_and_hasher(LOCAL_LIMIT, hasher.clone()), std::array::from_fn(|_| Vec::new())),
+            || {
+                (
+                    CountMap::with_capacity_and_hasher(LOCAL_LIMIT, hasher.clone()),
+                    std::array::from_fn(|_| Vec::new()),
+                )
+            },
             |(mut local, mut out), batch| -> Result<_> {
                 for seq in batch {
                     for word in process(seq.as_ref())? {
@@ -128,8 +134,14 @@ where
 #[inline]
 fn add_word(counts: &mut CountMap, word: String) -> bool {
     match counts.entry(CompactString::from(word)) {
-        Entry::Occupied(mut e) => { *e.get_mut() += 1; false }
-        Entry::Vacant(e) => { e.insert(1); true }
+        Entry::Occupied(mut e) => {
+            *e.get_mut() += 1;
+            false
+        }
+        Entry::Vacant(e) => {
+            e.insert(1);
+            true
+        }
     }
 }
 
@@ -144,20 +156,38 @@ mod tests {
             .collect();
         let split = |s: &str| Ok(s.split_whitespace().map(str::to_owned).collect());
         let run = |n| {
-            rayon::ThreadPoolBuilder::new().num_threads(n).build().unwrap().install(|| {
-                let mut t = BpeTrainer::new(2, 128);
-                t.show_progress = false;
-                t.feed(lines.iter(), split).unwrap();
-                t
-            })
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(n)
+                .build()
+                .unwrap()
+                .install(|| {
+                    let mut t = BpeTrainer::new(2, 128);
+                    t.show_progress = false;
+                    t.feed(lines.iter(), split).unwrap();
+                    t
+                })
         };
         let (serial, mut parallel) = (run(1), run(4));
         assert_eq!(serial, parallel);
         let before = parallel.clone();
-        assert!(parallel.feed(["ok", "err"].iter(), |s| {
-            if s == "err" { Err("boom".into()) } else { Ok(vec![s.to_owned()]) }
-        }).is_err());
+        assert!(
+            parallel
+                .feed(["ok", "err"].iter(), |s| {
+                    if s == "err" {
+                        Err("boom".into())
+                    } else {
+                        Ok(vec![s.to_owned()])
+                    }
+                })
+                .is_err()
+        );
         assert_eq!(parallel, before);
-        assert_eq!(serial.train_vocab().unwrap().1, parallel.do_train_entries(parallel.words.0.clone()).unwrap().1);
+        assert_eq!(
+            serial.train_vocab().unwrap().1,
+            parallel
+                .do_train_entries(parallel.words.0.clone())
+                .unwrap()
+                .1
+        );
     }
 }

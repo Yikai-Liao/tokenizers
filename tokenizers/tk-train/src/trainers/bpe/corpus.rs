@@ -21,17 +21,29 @@ pub(super) trait Slot: Copy + Eq + Send + Sync {
 impl Slot for u16 {
     const SEP: Self = u16::MAX;
     #[inline(always)]
-    fn to_u32(self) -> u32 { if self == u16::MAX { SEP } else { u32::from(self) } }
+    fn to_u32(self) -> u32 {
+        if self == u16::MAX {
+            SEP
+        } else {
+            u32::from(self)
+        }
+    }
     #[inline(always)]
-    fn from_u32(id: u32) -> Self { if id == SEP { u16::MAX } else { id as u16 } }
+    fn from_u32(id: u32) -> Self {
+        id as u16
+    }
 }
 
 impl Slot for u32 {
     const SEP: Self = SEP;
     #[inline(always)]
-    fn to_u32(self) -> u32 { self }
+    fn to_u32(self) -> u32 {
+        self
+    }
     #[inline(always)]
-    fn from_u32(id: u32) -> Self { id }
+    fn from_u32(id: u32) -> Self {
+        id
+    }
 }
 
 pub(super) enum Slots {
@@ -39,31 +51,39 @@ pub(super) enum Slots {
     Wide(Vec<u32>),
 }
 
-impl Slots {
-    pub(super) fn len(&self) -> usize {
-        match self { Self::Narrow(v) => v.len(), Self::Wide(v) => v.len() }
-    }
+macro_rules! with_slots {
+    ($s:expr, |$v:ident| $body:expr) => {
+        match $s {
+            super::corpus::Slots::Narrow($v) => $body,
+            super::corpus::Slots::Wide($v) => $body,
+        }
+    };
 }
+pub(super) use with_slots;
 
 macro_rules! build_slots {
     ($len:expr, $bound:expr, |$b:ident| $body:expr) => {
         if $bound < u16::MAX as usize {
-            let mut $b = vec![u16::MAX; $len]; $body; Slots::Narrow($b)
+            let mut $b = vec![u16::MAX; $len];
+            $body;
+            Slots::Narrow($b)
         } else {
-            let mut $b = vec![SEP; $len]; $body; Slots::Wide($b)
+            let mut $b = vec![SEP; $len];
+            $body;
+            Slots::Wide($b)
         }
     };
 }
 
-pub(super) fn compute_cuts<T: Slot>(slice: &[T], start: usize, end: usize, target: usize) -> Vec<usize> {
-    let span = end.saturating_sub(start);
-    if span <= 1 || target <= 1 {
-        return vec![start, end];
+fn compute_cuts<T: Slot>(slice: &[T], target: usize) -> Vec<usize> {
+    let end = slice.len();
+    if end <= 1 || target <= 1 {
+        return vec![0, end];
     }
     let mut cuts = Vec::with_capacity(target + 1);
-    cuts.push(start);
+    cuts.push(0);
     for k in 1..target {
-        let mut x = (start + span * k / target).max(cuts[cuts.len() - 1] + 1);
+        let mut x = (end * k / target).max(cuts[cuts.len() - 1] + 1);
         while x < end && slice[x] != T::SEP {
             x += 1;
         }
@@ -75,37 +95,6 @@ pub(super) fn compute_cuts<T: Slot>(slice: &[T], start: usize, end: usize, targe
     cuts
 }
 
-pub(super) fn scan_live<T: Slot>(
-    slice: &[T],
-    start: usize,
-    spans: &[u32],
-    weights: &WeightRuns,
-    max_len: usize,
-    mut visit: impl FnMut(u32, u32, u32, u64) -> Result<()>,
-) -> Result<()> {
-    let (bound, mut run_end, mut wt) = ((start + slice.len()) as u32, 0u32, 1u64);
-    let (mut prev, mut prev_p, mut prev_s, mut i) = (SEP, 0usize, 0usize, 1usize);
-    while i < slice.len() {
-        let cur = slice[i].to_u32();
-        if cur == SEP {
-            prev = SEP;
-            i += 1;
-            continue;
-        }
-        let s = spans[cur as usize] as usize;
-        if prev != SEP && (prev_s + s <= 2 || prev_s + s < max_len) {
-            let gp = (start + prev_p) as u32;
-            if gp >= run_end {
-                (wt, run_end) = weights.run_at(gp, bound);
-            }
-            visit(prev, cur, gp, wt)?;
-        }
-        (prev, prev_p, prev_s) = (cur, i, s);
-        i += s;
-    }
-    Ok(())
-}
-
 pub(super) struct Corpus {
     pub(super) slots: Slots,
     pub(super) cuts: Vec<usize>,
@@ -115,8 +104,7 @@ pub(super) struct Corpus {
 }
 
 pub(super) struct WeightRuns {
-    starts: Vec<u32>,
-    values: Vec<u64>,
+    runs: Vec<(u32, u64)>,
     unit_start: u32,
 }
 
@@ -126,12 +114,41 @@ impl WeightRuns {
         if pos >= self.unit_start {
             return (1, bound);
         }
-        let i = self.starts.partition_point(|&s| s <= pos) - 1;
-        (self.values[i], self.starts.get(i + 1).copied().unwrap_or(bound))
+        let i = self.runs.partition_point(|&(s, _)| s <= pos) - 1;
+        (self.runs[i].1, self.runs.get(i + 1).map_or(bound, |r| r.0))
     }
 }
 
 impl Corpus {
+    pub(super) fn scan_live<T: Slot>(
+        &self,
+        slice: &[T],
+        start: usize,
+        mut visit: impl FnMut(u32, u32, u32, u64) -> Result<()>,
+    ) -> Result<()> {
+        let (bound, mut run_end, mut wt) = ((start + slice.len()) as u32, 0u32, 1u64);
+        let (mut prev, mut prev_p, mut prev_s, mut i) = (SEP, 0usize, 0usize, 1usize);
+        while i < slice.len() {
+            let cur = slice[i].to_u32();
+            if cur == SEP {
+                prev = SEP;
+                i += 1;
+                continue;
+            }
+            let s = self.spans[cur as usize] as usize;
+            if prev != SEP && (prev_s + s <= 2 || prev_s + s < self.max_token_length) {
+                let gp = (start + prev_p) as u32;
+                if gp >= run_end {
+                    (wt, run_end) = self.weights.run_at(gp, bound);
+                }
+                visit(prev, cur, gp, wt)?;
+            }
+            (prev, prev_p, prev_s) = (cur, i, s);
+            i += s;
+        }
+        Ok(())
+    }
+
     pub(super) fn build<S: AsRef<str> + Sync>(
         trainer: &BpeTrainer,
         entries: &[(S, u64)],
@@ -139,33 +156,36 @@ impl Corpus {
         id2w: &mut Vec<CompactString>,
         progress: &Option<ProgressBar>,
     ) -> Result<Self> {
-        let (mut bmp, mut astral) = (vec![SEP; 1 << 16].into_boxed_slice(), AHashMap::new());
-        for (id, tok) in id2w.iter().enumerate() {
-            let mut cs = tok.chars();
-            if let (Some(c), None) = (cs.next(), cs.next()) {
-                if (c as u32) < (1 << 16) { bmp[c as usize] = id as u32; } else { astral.insert(c, id as u32); }
-            }
-        }
-        let lookup = |c: char| -> Option<u32> {
-            let id = if (c as u32) < (1 << 16) { bmp[c as usize] } else { astral.get(&c).copied().unwrap_or(SEP) };
-            (id != SEP).then_some(id)
-        };
-
-        let has_affix = trainer.continuing_subword_prefix.as_deref().is_some_and(|s| !s.is_empty())
-            || trainer.end_of_word_suffix.as_deref().is_some_and(|s| !s.is_empty());
+        let has = |o: &Option<String>| o.as_deref().is_some_and(|s| !s.is_empty());
+        let has_affix = has(&trainer.continuing_subword_prefix) || has(&trainer.end_of_word_suffix);
         trainer.update_progress(progress, entries.len(), "Tokenize words");
         let workers = rayon::current_num_threads().max(1);
         let mut spans = vec![0u32; id2w.len()];
-        let slot_bound = id2w.len().max(trainer.vocab_size);
 
         let (slots, weights) = if !has_affix {
-            let base_len = spans.len();
+            let mut bmp = vec![SEP; 1 << 16];
+            for (id, tok) in id2w.iter().enumerate() {
+                let mut cs = tok.chars();
+                if let (Some(c), None) = (cs.next(), cs.next())
+                    && (c as u32) < (1 << 16)
+                {
+                    bmp[c as usize] = id as u32;
+                }
+            }
+            let lookup = |c: char| -> Option<u32> {
+                if (c as u32) < (1 << 16) {
+                    (bmp[c as usize] != SEP).then_some(bmp[c as usize])
+                } else {
+                    w2id.get(c.encode_utf8(&mut [0; 4])).copied()
+                }
+            };
             let chunk = entries.len().div_ceil(workers * 4).max(1);
-            let measured: Vec<_> = entries
+            let parts: Vec<_> = entries
                 .par_chunks(chunk)
                 .enumerate()
                 .map(|(ci, slice)| {
-                    let (mut seen, mut heavy, mut unit) = (vec![false; base_len], Vec::new(), Vec::new());
+                    let (mut seen, mut heavy, mut unit) =
+                        (vec![false; spans.len()], Vec::new(), Vec::new());
                     for (off, (word, weight)) in slice.iter().enumerate() {
                         let mut len = 0u32;
                         for c in word.as_ref().chars() {
@@ -175,20 +195,26 @@ impl Corpus {
                             }
                         }
                         if len >= 2 && *weight > 0 {
-                            let item = (ci * chunk + off, len, *weight);
-                            if *weight == 1 { unit.push(item); } else { heavy.push(item); }
+                            [&mut heavy, &mut unit][usize::from(*weight == 1)].push((
+                                ci * chunk + off,
+                                len,
+                                *weight,
+                            ));
                         }
                     }
-                    if let Some(p) = progress { p.inc(slice.len() as u64); }
+                    if let Some(p) = progress {
+                        p.inc(slice.len() as u64);
+                    }
                     (heavy, unit, seen)
                 })
                 .collect();
-
-            let cap: usize = measured.iter().map(|(h, u, _)| h.len() + u.len()).sum();
-            let mut words = Vec::with_capacity(cap);
-            for (h, _, seen) in &measured {
+            let mut words =
+                Vec::with_capacity(parts.iter().map(|(h, u, _)| h.len() + u.len()).sum());
+            for (h, _, seen) in &parts {
                 for (id, &hit) in seen.iter().enumerate() {
-                    if hit { spans[id] = 1; }
+                    if hit {
+                        spans[id] = 1;
+                    }
                 }
                 words.extend_from_slice(h);
             }
@@ -197,40 +223,43 @@ impl Corpus {
             } else {
                 words.sort_unstable_by_key(|&(_, _, w)| Reverse(w));
             }
-            for (_, mut u, _) in measured {
+            for (_, mut u, _) in parts {
                 words.append(&mut u);
             }
             let (total_len, weights) = layout_words(&mut words)?;
-            let slots = build_slots!(total_len, slot_bound.max(spans.len()), |b| {
-                fill_plain(&mut b, &words, entries, &lookup, workers)
-            });
-            (slots, weights)
+            let bound = id2w.len().max(trainer.vocab_size).max(spans.len());
+            (
+                build_slots!(total_len, bound, |b| fill_plain(
+                    &mut b, &words, entries, &lookup, workers
+                )),
+                weights,
+            )
         } else {
-            let (mut flat, mut heavy, mut unit, mut buf) = (Vec::new(), Vec::new(), Vec::new(), String::new());
-            for (idx, (word, weight)) in entries.iter().enumerate() {
+            let (mut flat, mut words, mut buf) = (Vec::new(), Vec::new(), String::new());
+            for (word, weight) in entries {
                 let (off, mut len) = (flat.len(), 0u32);
                 for (first, last, c) in word.as_ref().chars().with_first_and_last() {
-                    if lookup(c).is_some()
-                        && let Some(id) = trainer.intern_initial_char(c, first, last, &mut buf, w2id, id2w)?
+                    if let Some(id) =
+                        trainer.intern_initial_char(c, first, last, &mut buf, w2id, id2w)?
                     {
-                        if id as usize >= spans.len() { spans.resize(id as usize + 1, 0); }
+                        spans.resize(spans.len().max(id as usize + 1), 0);
                         spans[id as usize] = 1;
                         flat.push(id);
                         len += 1;
                     }
                 }
                 if len >= 2 && *weight > 0 {
-                    let item = ((off, len as usize), len, *weight);
-                    if *weight == 1 { unit.push(item); } else { heavy.push(item); }
+                    words.push(((off, len as usize), len, *weight));
                 }
-                if (idx + 1) % 1024 == 0 && let Some(p) = progress { p.inc(1024); }
             }
-            if let Some(p) = progress { p.inc((entries.len() % 1024) as u64); }
-            heavy.sort_unstable_by_key(|&(_, _, w)| Reverse(w));
-            heavy.append(&mut unit);
-            let (total_len, weights) = layout_words(&mut heavy)?;
-            let slots = build_slots!(total_len, slot_bound.max(spans.len()), |b| {
-                for &((off, len), dst, _) in &heavy {
+            if let Some(p) = progress {
+                p.inc(entries.len() as u64);
+            }
+            words.sort_unstable_by_key(|&(_, _, w)| Reverse(w));
+            let (total_len, weights) = layout_words(&mut words)?;
+            let bound = id2w.len().max(trainer.vocab_size).max(spans.len());
+            let slots = build_slots!(total_len, bound, |b| {
+                for &((off, len), dst, _) in &words {
                     for (i, &id) in flat[off..off + len].iter().enumerate() {
                         b[dst as usize + i] = Slot::from_u32(id);
                     }
@@ -239,14 +268,20 @@ impl Corpus {
             (slots, weights)
         };
         trainer.finalize_progress(progress, entries.len(), "Tokenize words");
-
-        let target = if workers <= 1 { 1 } else { (workers * 2).clamp(2, 32) };
-        let cuts = match &slots {
-            Slots::Narrow(v) => compute_cuts(v, 0, v.len(), target),
-            Slots::Wide(v) => compute_cuts(v, 0, v.len(), target),
+        let target = if workers <= 1 {
+            1
+        } else {
+            (workers * 2).min(32)
         };
+        let cuts = with_slots!(&slots, |v| compute_cuts(v, target));
         spans.reserve(trainer.vocab_size.saturating_sub(spans.len()));
-        Ok(Self { slots, cuts, weights, spans, max_token_length: trainer.max_token_length.unwrap_or(usize::MAX) })
+        Ok(Self {
+            slots,
+            cuts,
+            weights,
+            spans,
+            max_token_length: trainer.max_token_length.unwrap_or(usize::MAX),
+        })
     }
 
     #[inline]
@@ -257,39 +292,31 @@ impl Corpus {
     #[inline]
     pub(super) fn activate(&mut self, pair: Pair, id: u32) {
         let span = self.spans[pair.0 as usize] + self.spans[pair.1 as usize];
-        if id as usize >= self.spans.len() {
-            self.spans.resize(id as usize + 1, 0);
-        }
+        self.spans.resize(self.spans.len().max(id as usize + 1), 0);
         self.spans[id as usize] = span;
     }
 }
 
 fn layout_words<T>(words: &mut [(T, u32, u64)]) -> Result<(usize, WeightRuns)> {
-    let (mut starts, mut values, mut unit_start, mut pos) = (Vec::new(), Vec::new(), None, 1usize);
+    let (mut runs, mut pos) = (Vec::<(u32, u64)>::new(), 1usize);
     for (_, slot, weight) in words.iter_mut() {
-        let next = pos.checked_add(*slot as usize + 1).ok_or("BPE corpus exceeds usize")?;
+        let next = pos
+            .checked_add(*slot as usize + 1)
+            .ok_or("BPE corpus exceeds usize")?;
         if next > u32::MAX as usize {
             return Err("BPE corpus exceeds u32 coordinate domain".into());
         }
-        *slot = pos as u32;
-        if values.last() != Some(weight) {
-            starts.push(pos as u32);
-            values.push(*weight);
-            if *weight == 1 && unit_start.is_none() {
-                unit_start = Some(pos as u32);
-            }
+        if runs.last().map(|r| r.1) != Some(*weight) {
+            runs.push((pos as u32, *weight));
         }
+        *slot = pos as u32;
         pos = next;
     }
-    let unit_start = match (unit_start, values.last()) {
-        (Some(s), Some(&1)) => s,
-        _ => pos as u32,
-    };
-    if starts.is_empty() {
-        starts.push(0);
-        values.push(0);
+    let unit_start = runs.last().filter(|r| r.1 == 1).map_or(pos as u32, |r| r.0);
+    if runs.is_empty() {
+        runs.push((0, 0));
     }
-    Ok((pos, WeightRuns { starts, values, unit_start }))
+    Ok((pos, WeightRuns { runs, unit_start }))
 }
 
 fn fill_plain<T: Slot, S: AsRef<str> + Sync, F: Fn(char) -> Option<u32> + Sync>(
@@ -306,7 +333,9 @@ fn fill_plain<T: Slot, S: AsRef<str> + Sync, F: Fn(char) -> Option<u32> + Sync>(
     let (mut slices, mut rest) = (Vec::new(), &mut buf[1..]);
     for (ci, wc) in words.chunks(group).enumerate() {
         let s0 = wc[0].1 as usize;
-        let s1 = words.get((ci + 1) * group).map_or(s0 + rest.len(), |x| x.1 as usize);
+        let s1 = words
+            .get((ci + 1) * group)
+            .map_or(s0 + rest.len(), |x| x.1 as usize);
         let (h, t) = rest.split_at_mut(s1 - s0);
         slices.push((wc, h));
         rest = t;

@@ -35,7 +35,6 @@ impl Positions {
 
     pub(super) fn iter_range(&self, start: u32, end: u32) -> RangeIter<'_> {
         match self {
-            Self::Inline(0, ..) => RangeIter::default(),
             Self::Inline(len, used, bytes) => RangeIter {
                 chunks: &[],
                 bytes: &bytes[..*used as usize],
@@ -45,52 +44,47 @@ impl Positions {
                 start,
                 end,
             },
-            Self::Chunks(_, list) => {
-                let ci = list.partition_point(|c| c.last < start);
-                let mut it = RangeIter { chunks: &list[ci..], start, end, ..RangeIter::default() };
-                it.load_chunk();
-                it
-            }
+            Self::Chunks(_, list) => RangeIter {
+                chunks: &list[list.partition_point(|c| c.last < start)..],
+                start,
+                end,
+                ..RangeIter::default()
+            },
         }
     }
 
     pub(super) fn concat(parts: &mut [Self]) -> Self {
-        let (mut total, mut non_empty, mut only) = (0u32, 0usize, 0usize);
-        for (i, p) in parts.iter().enumerate() {
-            let n = p.len() as u32;
-            if n > 0 {
-                total += n;
-                non_empty += 1;
-                only = i;
-            }
-        }
-        if non_empty == 0 {
+        let total: u32 = parts.iter().map(|p| p.len() as u32).sum();
+        if total == 0 {
             return Self::default();
         }
-        if non_empty == 1 {
-            return std::mem::take(&mut parts[only]);
+        if parts.iter().filter(|p| p.len() > 0).count() == 1 {
+            return std::mem::take(parts.iter_mut().find(|p| p.len() > 0).unwrap());
         }
         if total <= 128 {
             let mut b = PositionsBuilder::default();
             for p in parts.iter_mut() {
-                for pos in std::mem::take(p).iter_range(0, u32::MAX) {
-                    b.push(pos);
-                }
+                std::mem::take(p)
+                    .iter_range(0, u32::MAX)
+                    .for_each(|x| b.push(x));
             }
             return b.finish();
         }
-        let mut out = Vec::with_capacity(non_empty);
+        let mut out = Vec::with_capacity(parts.len());
         for p in parts.iter_mut() {
             match std::mem::take(p) {
                 Self::Inline(0, ..) => {}
                 Self::Inline(len, used, bytes) => {
-                    let mut s = &bytes[..used as usize];
+                    let raw = &bytes[..used as usize];
+                    let mut s = raw;
                     let first = decode_u32(&mut s);
-                    let mut last = first;
-                    for _ in 1..len {
-                        last += decode_u32(&mut s);
-                    }
-                    out.push(Chunk { first, last, len: u32::from(len), bytes: bytes[..used as usize].into() });
+                    let last = (1..len).fold(first, |a, _| a + decode_u32(&mut s));
+                    out.push(Chunk {
+                        first,
+                        last,
+                        len: u32::from(len),
+                        bytes: raw.into(),
+                    });
                 }
                 Self::Chunks(_, list) => out.extend(list.into_vec()),
             }
@@ -110,32 +104,26 @@ pub(super) struct RangeIter<'a> {
     end: u32,
 }
 
-impl RangeIter<'_> {
-    fn load_chunk(&mut self) -> bool {
-        let Some((c, rest)) = self.chunks.split_first() else { return false };
-        if c.first >= self.end {
-            self.chunks = &[];
-            return false;
-        }
-        self.chunks = rest;
-        self.bytes = &c.bytes;
-        self.rem = c.len;
-        self.fresh = true;
-        true
-    }
-}
-
 impl Iterator for RangeIter<'_> {
     type Item = u32;
     #[inline]
     fn next(&mut self) -> Option<u32> {
         loop {
-            if self.rem == 0 && !self.load_chunk() {
-                return None;
+            if self.rem == 0 {
+                let (c, rest) = self.chunks.split_first()?;
+                if c.first >= self.end {
+                    self.chunks = &[];
+                    return None;
+                }
+                (self.chunks, self.bytes, self.rem, self.fresh) = (rest, &c.bytes, c.len, true);
             }
             self.rem -= 1;
             let d = decode_u32(&mut self.bytes);
-            self.cur = if std::mem::replace(&mut self.fresh, false) { d } else { self.cur + d };
+            self.cur = if std::mem::replace(&mut self.fresh, false) {
+                d
+            } else {
+                self.cur + d
+            };
             if self.cur >= self.end {
                 self.chunks = &[];
                 self.rem = 0;
@@ -148,6 +136,7 @@ impl Iterator for RangeIter<'_> {
     }
 }
 
+#[derive(Default)]
 pub(super) struct PositionsBuilder {
     inline: [u8; INLINE_CAP],
     bytes: Vec<u8>,
@@ -155,12 +144,6 @@ pub(super) struct PositionsBuilder {
     last: u32,
     len: u32,
     used: u8,
-}
-
-impl Default for PositionsBuilder {
-    fn default() -> Self {
-        Self { inline: [0; INLINE_CAP], bytes: Vec::new(), first: 0, last: 0, len: 0, used: 0 }
-    }
 }
 
 impl PositionsBuilder {
@@ -171,21 +154,31 @@ impl PositionsBuilder {
 
     #[inline]
     pub(super) fn push(&mut self, pos: u32) {
-        let v = if self.len == 0 { self.first = pos; pos } else { pos - self.last };
+        let v = if self.len == 0 {
+            self.first = pos;
+            pos
+        } else {
+            pos - self.last
+        };
         self.last = pos;
         self.len += 1;
+        if (self.used as usize) <= INLINE_CAP - 5 {
+            let mut i = self.used as usize;
+            put_varint(v, |b| {
+                self.inline[i] = b;
+                i += 1;
+            });
+            self.used = i as u8;
+            return;
+        }
         if self.used != u8::MAX {
-            let mut idx = self.used as usize;
-            if encode_into(&mut self.inline, &mut idx, v) {
-                self.used = idx as u8;
-                return;
-            }
             self.bytes.clear();
             self.bytes.reserve(64);
-            self.bytes.extend_from_slice(&self.inline[..self.used as usize]);
+            self.bytes
+                .extend_from_slice(&self.inline[..self.used as usize]);
             self.used = u8::MAX;
         }
-        encode_vec(&mut self.bytes, v);
+        put_varint(v, |b| self.bytes.push(b));
     }
 
     pub(super) fn finish(&mut self) -> Positions {
@@ -197,36 +190,26 @@ impl PositionsBuilder {
         if used != u8::MAX {
             return Positions::Inline(len as u8, used, self.inline);
         }
-        Positions::Chunks(len, Box::new([Chunk {
-            first: self.first,
-            last: self.last,
+        let bytes = std::mem::take(&mut self.bytes).into_boxed_slice();
+        Positions::Chunks(
             len,
-            bytes: std::mem::take(&mut self.bytes).into_boxed_slice(),
-        }]))
+            Box::new([Chunk {
+                first: self.first,
+                last: self.last,
+                len,
+                bytes,
+            }]),
+        )
     }
 }
 
 #[inline(always)]
-fn encode_vec(out: &mut Vec<u8>, mut v: u32) {
+fn put_varint(mut v: u32, mut f: impl FnMut(u8)) {
     while v >= 0x80 {
-        out.push((v as u8) | 0x80);
+        f((v as u8) | 0x80);
         v >>= 7;
     }
-    out.push(v as u8);
-}
-
-#[inline(always)]
-fn encode_into(buf: &mut [u8; INLINE_CAP], idx: &mut usize, mut v: u32) -> bool {
-    while v >= 0x80 {
-        if *idx >= INLINE_CAP { return false; }
-        buf[*idx] = (v as u8) | 0x80;
-        *idx += 1;
-        v >>= 7;
-    }
-    if *idx >= INLINE_CAP { return false; }
-    buf[*idx] = v as u8;
-    *idx += 1;
-    true
+    f(v as u8);
 }
 
 #[inline(always)]
