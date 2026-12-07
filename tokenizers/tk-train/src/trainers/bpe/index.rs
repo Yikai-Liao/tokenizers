@@ -1,12 +1,12 @@
-//! Exact-bucket monotonic queue, L2 heavy-hitter filter, and dual-endpoint stripe merges.
+//! Exact-bucket monotonic queue, L2 heavy-hitter filter, and LSE lock-free stripe merges.
 
-use super::corpus::{Corpus, SEP, Slot, WeightRuns, with_slots};
+use super::corpus::{Corpus, RIGHT_TAG, SEP, Slot, WeightRuns, with_slots};
 use super::positions::{Positions, PositionsBuilder};
 use ahash::AHashMap;
 use rayon::prelude::*;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use tk_encode::Result;
 use tk_encode::models::bpe::Pair;
 
@@ -40,10 +40,17 @@ fn cm_buckets(k: u64) -> (usize, usize) {
 }
 #[inline(always)]
 fn bump_u8(cell: &AtomicU8, add: u8, cap: u8) {
-    if cell.load(Ordering::Relaxed) < cap {
-        let _ = cell.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |x| {
-            (x < cap).then_some(x.saturating_add(add))
-        });
+    let mut cur = cell.load(Ordering::Relaxed);
+    while cur < cap {
+        match cell.compare_exchange_weak(
+            cur,
+            cur.saturating_add(add),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => break,
+            Err(x) => cur = x,
+        }
     }
 }
 
@@ -60,16 +67,21 @@ pub(super) struct PairIndex {
 
 #[derive(Default)]
 struct Shard {
-    pairs: AHashMap<u64, (u64, Positions)>,
+    pairs: AHashMap<u64, (AtomicU64, Positions)>,
     inbox: Vec<Delta>,
-    born_map: AHashMap<u64, usize>,
-    born_list: Vec<(u64, i128, Vec<Positions>)>,
 }
 
 impl PairIndex {
     pub(super) fn build(corpus: &Corpus, min_frequency: u64, init_wm: Option<u64>) -> Result<Self> {
         let floor = min_frequency.max(1);
-        let default_wm = [1, 32][usize::from(*corpus.cuts.last().unwrap_or(&0) >= 16_000_000)];
+        let len = *corpus.cuts.last().unwrap_or(&0);
+        let default_wm = if len >= 16_000_000 {
+            32
+        } else if len >= 2_000_000 {
+            16
+        } else {
+            1
+        };
         let stripes = corpus.cuts.len().saturating_sub(1).max(1);
         let mut idx = Self {
             shards: (0..SHARDS).map(|_| Shard::default()).collect(),
@@ -88,6 +100,15 @@ impl PairIndex {
         };
         idx.populate(corpus)?;
         Ok(idx)
+    }
+
+    pub(super) fn lower_to_one(&mut self, corpus: &Corpus) -> Result<bool> {
+        if self.watermark <= 1 {
+            return Ok(false);
+        }
+        self.watermark = 1;
+        self.populate(corpus)?;
+        Ok(true)
     }
 
     pub(super) fn advance_watermark(&mut self, corpus: &Corpus) -> Result<bool> {
@@ -116,7 +137,18 @@ impl PairIndex {
     #[inline]
     fn pair_count(&self, key: u64) -> u64 {
         let sh = &self.shards[shard_of(key)];
-        sh.pairs.get(&key).map_or(0, |v| v.0)
+        sh.pairs
+            .get(&key)
+            .map_or(0, |v| v.0.load(Ordering::Relaxed))
+    }
+
+    #[inline]
+    fn demote_or_drop(&mut self, key: u64, cur: u64) {
+        if cur >= self.watermark {
+            self.enqueue(key, cur);
+        } else {
+            self.shards[shard_of(key)].pairs.remove(&key);
+        }
     }
 
     pub(super) fn peek_certified(&mut self) -> Option<(Pair, u64)> {
@@ -126,11 +158,9 @@ impl PairIndex {
                 return Some((unpack_pair(key), cur));
             }
             self.top.pop();
-            if cur >= self.watermark {
-                self.enqueue(key, cur);
-            }
+            self.demote_or_drop(key, cur);
         }
-        let min_b = self.watermark as usize;
+        let min_b = self.watermark.max(self.floor) as usize;
         while self.cursor >= min_b {
             let c = self.cursor;
             if !self.buckets[c].is_empty() {
@@ -138,8 +168,8 @@ impl PairIndex {
                     let cur = self.pair_count(key);
                     if cur == c as u64 {
                         self.ready.push(key);
-                    } else if cur >= self.watermark {
-                        self.enqueue(key, cur);
+                    } else {
+                        self.demote_or_drop(key, cur);
                     }
                 }
                 self.ready.sort_unstable_by(|a, b| b.cmp(a));
@@ -151,9 +181,7 @@ impl PairIndex {
                     return Some((unpack_pair(key), cur));
                 }
                 self.ready.pop();
-                if cur >= self.watermark {
-                    self.enqueue(key, cur);
-                }
+                self.demote_or_drop(key, cur);
             }
             if c == min_b {
                 break;
@@ -171,6 +199,7 @@ impl PairIndex {
         let (_, pos) = self.shards[shard_of(key)].pairs.remove(&key).unwrap();
         (unpack_pair(key), pos)
     }
+
     pub(super) fn retire(self) {
         if rayon::current_num_threads() > 1 {
             self.shards.into_par_iter().for_each(drop);
@@ -190,8 +219,7 @@ impl PairIndex {
         if *corpus.cuts.last().unwrap_or(&0) <= 2 {
             return Ok(());
         }
-        let wm = self.watermark;
-        let p = &mut self.pool;
+        let (wm, p) = (self.watermark, &mut self.pool);
         let active = with_slots!(&corpus.slots, |v| populate_typed(v, corpus, wm, p))?;
         self.commit_pool(active)
     }
@@ -209,18 +237,35 @@ impl PairIndex {
             ref cuts,
             ref weights,
             ref spans,
+            ref mut occ_spans,
             max_token_length,
         } = *corpus;
         let ctx = MergeCtx {
             spans,
             weights,
             max_len: max_token_length,
-            min_born: if parallel { 1 } else { self.watermark },
-            min_new_id: rules.iter().map(|r| r.1).min().unwrap_or(u32::MAX),
-            shards: (self.watermark > self.floor).then_some(self.shards.as_slice()),
+            min_born: if parallel || !occ_spans.is_empty() {
+                1
+            } else {
+                self.watermark
+            },
+            min_new_id: if rules.len() == 1 {
+                u32::MAX
+            } else {
+                rules[0].1
+            },
+            shards: &self.shards,
         };
         let p = &mut self.pool;
-        let active = with_slots!(slots, |v| run_stripes(v, cuts, &ctx, rules, p, parallel));
+        let active = with_slots!(slots, |v| run_stripes(
+            v,
+            occ_spans.as_mut_slice(),
+            cuts,
+            &ctx,
+            rules,
+            p,
+            parallel
+        ));
         self.commit_pool(active)
     }
 
@@ -270,7 +315,7 @@ fn populate_typed<T: Slot>(
     let (dom, cuts) = (corpus.spans.len(), &corpus.cuts);
     let step = if dom > 256 && cuts.len() > 3 { 2 } else { 1 };
     let (n, wm_u8) = ((cuts.len() - 1).div_ceil(step), watermark.min(255) as u8);
-    let use_cm = dom > 256 && wm_u8 >= 2 && slots.len() >= 1_000_000;
+    let use_cm = dom > 256 && wm_u8 >= 2 && slots.len() >= 500_000;
     let cm: Vec<AtomicU8> = (0..if use_cm { CM_LEN } else { 0 })
         .map(|_| AtomicU8::new(0))
         .collect();
@@ -288,7 +333,6 @@ fn populate_typed<T: Slot>(
             });
         });
     }
-
     let min_emit = if n == 1 { watermark } else { 1 };
     pool[..n]
         .par_iter_mut()
@@ -349,41 +393,57 @@ struct MergeCtx<'a> {
     max_len: usize,
     min_born: u64,
     min_new_id: u32,
-    shards: Option<&'a [Shard]>,
+    shards: &'a [Shard],
 }
 
 fn run_stripes<T: Slot>(
     buf: &mut [T],
+    occ_buf: &mut [u32],
     cuts: &[usize],
     ctx: &MergeCtx<'_>,
     rules: &[(Pair, u32, Positions)],
     pool: &mut [StripeCollector],
     parallel: bool,
 ) -> usize {
-    let step = |s: &mut [T], base: usize, col: &mut StripeCollector| {
+    let step = |s: &mut [T], occ: &mut [u32], base: usize, col: &mut StripeCollector| {
         col.slots
             .iter_mut()
             .for_each(|v| v.resize(ctx.spans.len(), u32::MAX));
         let (lo, hi) = (base as u32, (base + s.len()) as u32);
         for &(pair, id, ref pos) in rules {
-            merge_stripe(s, base, ctx, pair, id, pos.iter_range(lo, hi), col);
+            if occ.is_empty() {
+                merge_stripe::<T, false>(
+                    s,
+                    occ,
+                    base,
+                    ctx,
+                    (pair, id),
+                    pos.iter_range(lo, hi),
+                    col,
+                );
+            } else {
+                merge_stripe::<T, true>(s, occ, base, ctx, (pair, id), pos.iter_range(lo, hi), col);
+            }
         }
     };
     if !parallel {
-        step(buf, 0, &mut pool[0]);
+        step(buf, occ_buf, 0, &mut pool[0]);
         return 1;
     }
-    let (mut slices, mut rest) = (Vec::with_capacity(cuts.len() - 1), buf);
+    let has_occ = !occ_buf.is_empty();
+    let (mut slices, mut rest, mut o_rest) = (Vec::with_capacity(cuts.len() - 1), buf, occ_buf);
     for w in cuts.windows(2) {
-        let (h, t) = rest.split_at_mut(w[1] - w[0]);
-        slices.push((w[0], h));
-        rest = t;
+        let len = w[1] - w[0];
+        let (h, t) = rest.split_at_mut(len);
+        let (oh, ot) = o_rest.split_at_mut(if has_occ { len } else { 0 });
+        slices.push((w[0], h, oh));
+        (rest, o_rest) = (t, ot);
     }
     let n = slices.len();
     slices
         .into_par_iter()
         .zip(&mut pool[..n])
-        .for_each(|((base, s), col)| step(s, base, col));
+        .for_each(|((base, s, occ), col)| step(s, occ, base, col));
     n
 }
 
@@ -441,13 +501,10 @@ impl StripeCollector {
             if rem_w != 0 {
                 let (x, y) = if side == 0 { (nbr, a) } else { (b, nbr) };
                 let k = pack_pair(x, y);
-                if x >= ctx.min_new_id
-                    || y >= ctx.min_new_id
-                    || ctx
-                        .shards
-                        .is_none_or(|s| s[shard_of(k)].pairs.contains_key(&k))
-                {
+                if x == id || y == id || x >= ctx.min_new_id || y >= ctx.min_new_id {
                     emit(k, -(rem_w as i64), Positions::default());
+                } else if let Some((cnt, _)) = ctx.shards[shard_of(k)].pairs.get(&k) {
+                    cnt.fetch_sub(rem_w, Ordering::Relaxed);
                 }
             }
             if !pos.is_empty() && born_w >= ctx.min_born {
@@ -472,22 +529,21 @@ fn prefetch_slot<T>(ptr: *const T) {
     let _ = ptr;
 }
 
-fn merge_stripe<T: Slot>(
+fn merge_stripe<T: Slot, const OCC: bool>(
     tok: &mut [T],
+    occ: &mut [u32],
     base: usize,
     ctx: &MergeCtx<'_>,
-    (a, b): Pair,
-    id: u32,
+    ((a, b), id): (Pair, u32),
     mut iter: impl Iterator<Item = u32>,
     col: &mut StripeCollector,
 ) {
     let (a_s, b_s, id_s) = (T::from_u32(a), T::from_u32(b), T::from_u32(id));
-    let (sa, sb) = (
+    let (sa0, sb0) = (
         ctx.spans[a as usize] as usize,
         ctx.spans[b as usize] as usize,
     );
-    let (sid, bound, mut min_pos, mut run_end, mut wt) =
-        (sa + sb, (base + tok.len()) as u32, 0usize, 0u32, 1u64);
+    let (bound, mut min_pos, mut run_end, mut wt) = ((base + tok.len()) as u32, 0usize, 0u32, 1u64);
     let (mut ring, mut head, mut len) = ([0u32; 16], 0usize, 0usize);
     while len < 16
         && let Some(gp) = iter.next()
@@ -508,87 +564,129 @@ fn merge_stripe<T: Slot>(
         if p < min_pos || tok[p] != a_s {
             continue;
         }
+        let sa = if OCC {
+            let v = occ[p];
+            if v == 0 || (v & RIGHT_TAG) != 0 {
+                continue;
+            }
+            v as usize
+        } else {
+            sa0
+        };
         let q = p + sa;
         if tok.get(q) != Some(&b_s) {
             continue;
         }
-        let after = q + sb;
+        let sb = if OCC {
+            let v = occ[q];
+            if v == 0 || (v & RIGHT_TAG) != 0 {
+                continue;
+            }
+            v as usize
+        } else {
+            sb0
+        };
+        let (sid, after) = (sa + sb, q + sb);
         min_pos = after;
         if gp >= run_end {
             (wt, run_end) = ctx.weights.run_at(gp, bound);
         }
         let l = tok[p - 1].to_u32();
         if l != SEP {
-            let ls = ctx.spans[l as usize];
-            col.record(
-                0,
-                l,
-                wt,
-                (ls as usize + sid < ctx.max_len).then_some(gp - ls),
-            );
+            let ls = if OCC {
+                occ[p - 1] & !RIGHT_TAG
+            } else {
+                ctx.spans[l as usize]
+            };
+            if ls as usize + sa <= 2 || ls as usize + sa < ctx.max_len {
+                col.record(
+                    0,
+                    l,
+                    wt,
+                    (ls as usize + sid < ctx.max_len).then_some(gp - ls),
+                );
+            }
         }
         let r = tok.get(after).map_or(SEP, |x| x.to_u32());
         if r != SEP {
-            let rs = ctx.spans[r as usize] as usize;
-            col.record(1, r, wt, (sid + rs < ctx.max_len).then_some(gp));
+            let rs = if OCC {
+                (occ[after] & !RIGHT_TAG) as usize
+            } else {
+                ctx.spans[r as usize] as usize
+            };
+            if sb + rs <= 2 || sb + rs < ctx.max_len {
+                col.record(1, r, wt, (sid + rs < ctx.max_len).then_some(gp));
+            }
         }
         tok[p] = id_s;
         if q + 1 != after {
             tok[q] = T::SEP;
         }
         tok[after - 1] = id_s;
+        if OCC {
+            occ[q] = 0;
+            occ[p] = sid as u32;
+            occ[after - 1] = (sid as u32) | RIGHT_TAG;
+        }
     }
     col.flush_rule((a, b), id, ctx);
 }
 
 impl Shard {
     fn commit(&mut self, watermark: u64) -> Result<Vec<(u64, u64)>> {
-        if self.inbox.is_empty() {
+        let n = self.inbox.len();
+        if n == 0 {
             return Ok(Vec::new());
         }
-        let mut active = 0usize;
-        for (key, delta, pos) in self.inbox.drain(..) {
-            if pos.len() == 0
-                && let Some(entry) = self.pairs.get_mut(&key)
-            {
-                let next = entry.0 as i128 + i128::from(delta);
+        if n == 1 && !self.pairs.contains_key(&self.inbox[0].0) {
+            let (k, d, p) = self.inbox.pop().unwrap();
+            if i128::from(d) >= i128::from(watermark) && p.len() > 0 {
+                let t = d as u64;
+                self.pairs.insert(k, (AtomicU64::new(t), p));
+                return Ok(vec![(k, t)]);
+            }
+            return Ok(Vec::new());
+        }
+        let mut order: Vec<u32> = (0..n as u32).collect();
+        order.sort_by_key(|&i| self.inbox[i as usize].0);
+        let (mut out, mut parts, mut i) = (Vec::new(), Vec::new(), 0);
+        while i < n {
+            let key = self.inbox[order[i] as usize].0;
+            let mut signed = 0i128;
+            while i < n && self.inbox[order[i] as usize].0 == key {
+                let d = &mut self.inbox[order[i] as usize];
+                signed += i128::from(d.1);
+                let p = std::mem::take(&mut d.2);
+                if p.len() > 0 {
+                    parts.push(p);
+                }
+                i += 1;
+            }
+            if let Some((cnt, old_pos)) = self.pairs.get_mut(&key) {
+                let prev = cnt.load(Ordering::Relaxed);
+                let next = i128::from(prev) + signed;
                 if next < i128::from(watermark) {
                     self.pairs.remove(&key);
                 } else {
-                    entry.0 = next as u64;
+                    let total = u64::try_from(next).map_err(|_| "BPE pair count exceeds u64")?;
+                    cnt.store(total, Ordering::Relaxed);
+                    if !parts.is_empty() {
+                        let added = Positions::concat(&mut parts);
+                        *old_pos = Positions::merge(std::mem::take(old_pos), added);
+                    }
+                    if total > prev {
+                        out.push((key, total));
+                    }
                 }
-                continue;
-            }
-            let bi = *self.born_map.entry(key).or_insert_with(|| {
-                let idx = active;
-                active += 1;
-                if idx == self.born_list.len() {
-                    self.born_list.push((key, 0, Vec::new()));
-                } else {
-                    (self.born_list[idx].0, self.born_list[idx].1) = (key, 0);
-                }
-                idx
-            });
-            self.born_list[bi].1 += i128::from(delta);
-            if pos.len() > 0 {
-                self.born_list[bi].2.push(pos);
-            }
-        }
-        let (mut out, big) = (Vec::new(), active > 16);
-        for (key, signed, parts) in &mut self.born_list[..active] {
-            if !big {
-                self.born_map.remove(key);
-            }
-            if *signed >= i128::from(watermark) && !parts.is_empty() {
-                let total = u64::try_from(*signed).map_err(|_| "BPE pair count exceeds u64")?;
-                self.pairs.insert(*key, (total, Positions::concat(parts)));
-                out.push((*key, total));
+            } else if signed >= i128::from(watermark) && !parts.is_empty() {
+                let total = u64::try_from(signed).map_err(|_| "BPE pair count exceeds u64")?;
+                self.pairs
+                    .insert(key, (AtomicU64::new(total), Positions::concat(&mut parts)));
+                out.push((key, total));
             }
             parts.clear();
         }
-        if big {
-            self.born_map.clear();
-        }
+        self.inbox.clear();
         Ok(out)
     }
 }

@@ -4,7 +4,6 @@ use ahash::{AHashMap, RandomState};
 use compact_str::CompactString;
 use rayon::prelude::*;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::collections::hash_map::Entry;
 use std::fmt;
 use std::sync::Mutex;
 use tk_encode::Result;
@@ -12,8 +11,8 @@ use tk_encode::Result;
 type CountMap = AHashMap<CompactString, u64>;
 
 const SHARDS: usize = 64;
-const LOCAL_LIMIT: usize = 16_384;
-const BATCH_SIZE: usize = 256;
+const LOCAL_LIMIT: usize = 32_768;
+const BATCH_SIZE: usize = 512;
 
 #[derive(Clone, Default)]
 pub(super) struct WordCounts(pub(super) Vec<(CompactString, u64)>);
@@ -133,16 +132,17 @@ where
 
 #[inline]
 fn add_word(counts: &mut CountMap, word: String) -> bool {
-    match counts.entry(CompactString::from(word)) {
-        Entry::Occupied(mut e) => {
-            *e.get_mut() += 1;
-            false
-        }
-        Entry::Vacant(e) => {
-            e.insert(1);
-            true
-        }
+    if let Some(c) = counts.get_mut(word.as_str()) {
+        *c += 1;
+        return false;
     }
+    let cs = if word.capacity() <= word.len() + 16 {
+        CompactString::from(word)
+    } else {
+        CompactString::new(&word)
+    };
+    counts.insert(cs, 1);
+    true
 }
 
 #[cfg(test)]
