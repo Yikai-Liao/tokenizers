@@ -1,40 +1,78 @@
-//! Sharded pair counts, unified initial pair construction, and stripe merge commit.
+//! Monotonic bucket queue, conservative heavy-hitter horizon, and dual-endpoint stripe merges.
 
-use super::corpus::{Corpus, SEP, Slot, Slots, WeightRuns, compute_cuts};
+use super::corpus::{Corpus, SEP, Slot, Slots, WeightRuns, compute_cuts, scan_live};
 use super::positions::{Positions, PositionsBuilder};
 use ahash::AHashMap;
-use dary_heap::OctonaryHeap;
 use rayon::prelude::*;
 use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use tk_encode::Result;
 use tk_encode::models::bpe::Pair;
 
 const SHARDS: usize = 64;
 const PARALLEL_OCC: usize = 4096;
-const CHUNK_CAP: usize = 1 << 24;
+const DIRECT_BUCKETS: usize = 1 << 16;
+const CM_BITS: usize = 22;
+const CM_LEN: usize = 1 << CM_BITS;
 
-type HeapEntry = (u64, Reverse<u64>);
-type Delta = (u64, i64, Positions);
-type InitFrag = (u64, u64, Positions);
+type Delta = (u64, u64, Positions);
 
 #[inline(always)]
-pub(super) fn pack_pair(a: u32, b: u32) -> u64 {
-    (u64::from(a) << 32) | u64::from(b)
-}
+pub(super) fn pack_pair(a: u32, b: u32) -> u64 { (u64::from(a) << 32) | u64::from(b) }
 #[inline(always)]
-pub(super) fn unpack_pair(k: u64) -> Pair {
-    ((k >> 32) as u32, k as u32)
-}
+pub(super) fn unpack_pair(k: u64) -> Pair { ((k >> 32) as u32, k as u32) }
 #[inline(always)]
-fn shard_of(k: u64) -> usize {
-    ((k.wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> 58) as usize
+fn shard_of(k: u64) -> usize { ((k.wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> 58) as usize }
+#[inline(always)]
+fn cm_buckets(k: u64) -> (usize, usize) {
+    let h = k.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    ((h >> (64 - CM_BITS)) as usize, ((h >> 20) as usize) & (CM_LEN - 1))
+}
+
+struct BucketQueue {
+    top: BinaryHeap<(u64, Reverse<u64>)>,
+    buckets: Vec<Vec<u64>>,
+    ready: Vec<u64>,
+    cursor: usize,
+}
+
+impl BucketQueue {
+    fn new() -> Self {
+        Self { top: BinaryHeap::new(), buckets: (0..DIRECT_BUCKETS).map(|_| Vec::new()).collect(), ready: Vec::new(), cursor: 0 }
+    }
+
+    fn clear(&mut self) {
+        self.top.clear();
+        self.ready.clear();
+        for b in &mut self.buckets[..=self.cursor.min(DIRECT_BUCKETS - 1)] {
+            b.clear();
+        }
+        self.cursor = 0;
+    }
+
+    #[inline]
+    fn push(&mut self, key: u64, total: u64) {
+        if total >= DIRECT_BUCKETS as u64 {
+            self.top.push((total, Reverse(key)));
+        } else {
+            let b = total as usize;
+            if b > self.cursor {
+                if !self.ready.is_empty() {
+                    self.buckets[self.cursor].append(&mut self.ready);
+                }
+                self.cursor = b;
+            }
+            self.buckets[b].push(key);
+        }
+    }
 }
 
 pub(super) struct PairIndex {
     shards: Vec<Shard>,
-    heap: OctonaryHeap<HeapEntry>,
+    queue: BucketQueue,
     pool: Vec<StripeCollector>,
     floor: u64,
+    watermark: u64,
 }
 
 #[derive(Default)]
@@ -42,113 +80,138 @@ struct Shard {
     pairs: AHashMap<u64, (u64, Positions)>,
     inbox: Vec<Delta>,
     born_map: AHashMap<u64, usize>,
-    born_list: Vec<(u64, i64, Vec<Positions>)>,
+    born_list: Vec<(u64, u64, u64, Vec<Positions>)>,
 }
 
 impl PairIndex {
     pub(super) fn build(corpus: &Corpus, min_frequency: u64) -> Result<Self> {
         let floor = min_frequency.max(1);
-        let built: Vec<(Shard, Vec<HeapEntry>)> = if corpus.slots.len() <= 2 {
-            (0..SHARDS)
-                .map(|_| (Shard::default(), Vec::new()))
-                .collect()
-        } else {
-            match &corpus.slots {
-                Slots::Narrow(v) => build_initial(v, corpus, floor)?,
-                Slots::Wide(v) => build_initial(v, corpus, floor)?,
-            }
-        };
-        let mut shards = Vec::with_capacity(SHARDS);
-        let mut heap = OctonaryHeap::with_capacity(built.iter().map(|(_, c)| c.len()).sum());
-        for (shard, cands) in built {
-            shards.push(shard);
-            heap.extend(cands);
-        }
+        let watermark = if corpus.slots.len() >= 16_000_000 { 32 } else { 1 }.max(floor);
+        Self::build_with_watermark(corpus, floor, watermark)
+    }
+
+    pub(super) fn build_with_watermark(corpus: &Corpus, floor: u64, watermark: u64) -> Result<Self> {
         let stripes = corpus.cuts.len().saturating_sub(1).max(1);
-        let pool = (0..stripes).map(|_| StripeCollector::default()).collect();
-        Ok(Self {
-            shards,
-            heap,
-            pool,
+        let mut idx = Self {
+            shards: (0..SHARDS).map(|_| Shard::default()).collect(),
+            queue: BucketQueue::new(),
+            pool: (0..stripes).map(|_| StripeCollector::default()).collect(),
             floor,
-        })
+            watermark: watermark.max(floor),
+        };
+        idx.populate(corpus)?;
+        Ok(idx)
+    }
+
+    pub(super) fn advance_watermark(&mut self, corpus: &Corpus) -> Result<bool> {
+        if self.watermark <= self.floor {
+            return Ok(false);
+        }
+        self.watermark = (self.watermark >> 3).max(self.floor);
+        self.populate(corpus)?;
+        Ok(true)
+    }
+
+    #[inline]
+    fn pair_count(&self, key: u64) -> u64 {
+        self.shards[shard_of(key)].pairs.get(&key).map_or(0, |v| v.0)
     }
 
     pub(super) fn peek_certified(&mut self) -> Option<(Pair, u64)> {
-        while let Some(&(cached, Reverse(key))) = self.heap.peek() {
-            let cur = self.shards[shard_of(key)]
-                .pairs
-                .get(&key)
-                .map_or(0, |v| v.0);
-            if cur < self.floor {
-                self.heap.pop();
-            } else if cached != cur {
-                self.heap.pop();
-                self.heap.push((cur, Reverse(key)));
-            } else {
+        while let Some(&(cached, Reverse(key))) = self.queue.top.peek() {
+            let cur = self.pair_count(key);
+            if cur == cached {
                 return Some((unpack_pair(key), cur));
             }
+            self.queue.top.pop();
+            if cur >= self.watermark {
+                self.queue.push(key, cur);
+            }
+        }
+        let min_b = self.watermark as usize;
+        while self.queue.cursor >= min_b && self.queue.cursor < DIRECT_BUCKETS {
+            let c = self.queue.cursor;
+            if !self.queue.buckets[c].is_empty() {
+                for i in 0..self.queue.buckets[c].len() {
+                    let key = self.queue.buckets[c][i];
+                    let cur = self.pair_count(key);
+                    if cur == c as u64 {
+                        self.queue.ready.push(key);
+                    } else if cur >= self.watermark {
+                        self.queue.buckets[cur as usize].push(key);
+                    }
+                }
+                self.queue.buckets[c].clear();
+                if self.queue.ready.len() > 1 {
+                    self.queue.ready.sort_unstable_by(|a, b| b.cmp(a));
+                    self.queue.ready.dedup();
+                }
+            }
+            while let Some(&key) = self.queue.ready.last() {
+                let cur = self.pair_count(key);
+                if cur == c as u64 {
+                    return Some((unpack_pair(key), cur));
+                }
+                self.queue.ready.pop();
+                if cur >= self.watermark {
+                    self.queue.buckets[cur as usize].push(key);
+                }
+            }
+            if c == min_b {
+                break;
+            }
+            self.queue.cursor -= 1;
         }
         None
     }
 
     pub(super) fn pop_certified(&mut self) -> (Pair, Positions) {
-        let (_, Reverse(key)) = self.heap.pop().expect("certified head exists");
-        let (_, pos) = self.shards[shard_of(key)]
-            .pairs
-            .remove(&key)
-            .expect("certified pair exists");
+        let key = if let Some(&(_, Reverse(k))) = self.queue.top.peek() {
+            self.queue.top.pop();
+            k
+        } else {
+            self.queue.ready.pop().expect("certified bucket head exists")
+        };
+        let (_, pos) = self.shards[shard_of(key)].pairs.remove(&key).expect("certified pair exists");
         (unpack_pair(key), pos)
     }
 
     pub(super) fn retire(self) {
-        let Self { shards, heap, .. } = self;
-        drop(heap);
+        let Self { shards, queue, .. } = self;
+        drop(queue);
         if rayon::current_num_threads() > 1 {
             shards.into_par_iter().for_each(drop);
         }
     }
 
-    pub(super) fn apply_rules(
-        &mut self,
-        corpus: &mut Corpus,
-        rules: &[(Pair, u32, Positions)],
-    ) -> Result<()> {
+    fn populate(&mut self, corpus: &Corpus) -> Result<()> {
+        for sh in &mut self.shards {
+            sh.pairs.clear();
+        }
+        self.queue.clear();
+        if corpus.slots.len() <= 2 {
+            return Ok(());
+        }
+        let active = match &corpus.slots {
+            Slots::Narrow(v) => populate_typed(v, corpus, &mut self.watermark, self.floor, &mut self.pool)?,
+            Slots::Wide(v) => populate_typed(v, corpus, &mut self.watermark, self.floor, &mut self.pool)?,
+        };
+        self.commit_pool(active)
+    }
+
+    pub(super) fn apply_rules(&mut self, corpus: &mut Corpus, rules: &[(Pair, u32, Positions)]) -> Result<()> {
         let workers = rayon::current_num_threads().max(1);
         let total_occ: usize = rules.iter().map(|(_, _, p)| p.len()).sum();
         let parallel = workers > 1 && total_occ >= PARALLEL_OCC && corpus.cuts.len() > 2;
-        let Corpus {
-            ref mut slots,
-            ref cuts,
-            ref weights,
-            ref spans,
-            max_token_length,
-            ..
-        } = *corpus;
-
+        let Corpus { ref mut slots, ref cuts, ref weights, ref spans, max_token_length } = *corpus;
         let active = match slots {
-            Slots::Narrow(v) => run_stripes(
-                v,
-                cuts,
-                weights,
-                spans,
-                max_token_length,
-                rules,
-                &mut self.pool,
-                parallel,
-            ),
-            Slots::Wide(v) => run_stripes(
-                v,
-                cuts,
-                weights,
-                spans,
-                max_token_length,
-                rules,
-                &mut self.pool,
-                parallel,
-            ),
+            Slots::Narrow(v) => run_stripes(v, cuts, weights, spans, max_token_length, rules, &mut self.pool, parallel),
+            Slots::Wide(v) => run_stripes(v, cuts, weights, spans, max_token_length, rules, &mut self.pool, parallel),
         };
+        self.commit_pool(active)
+    }
 
+    fn commit_pool(&mut self, active: usize) -> Result<()> {
         let mut mask = 0u64;
         for part in &mut self.pool[..active] {
             let mut m = std::mem::replace(&mut part.shard_mask, 0);
@@ -162,31 +225,123 @@ impl PairIndex {
         if mask == 0 {
             return Ok(());
         }
-
-        let floor = self.floor;
+        let wm = self.watermark;
         if active > 1 && mask.count_ones() > 8 {
-            let born: Vec<Vec<HeapEntry>> = self
-                .shards
-                .par_iter_mut()
-                .map(|sh| {
-                    if sh.inbox.is_empty() {
-                        Ok(Vec::new())
-                    } else {
-                        sh.commit(floor)
-                    }
-                })
-                .collect::<Result<_>>()?;
-            born.into_iter().for_each(|list| self.heap.extend(list));
+            let born: Vec<Vec<(u64, u64)>> = self.shards.par_iter_mut().map(|sh| {
+                if sh.inbox.is_empty() { Ok(Vec::new()) } else { sh.commit(wm) }
+            }).collect::<Result<_>>()?;
+            born.into_iter().flatten().for_each(|(k, t)| self.queue.push(k, t));
         } else {
             let mut m = mask;
             while m != 0 {
                 let s = m.trailing_zeros() as usize;
                 m &= m - 1;
-                self.heap.extend(self.shards[s].commit(floor)?);
+                for (k, t) in self.shards[s].commit(wm)? {
+                    self.queue.push(k, t);
+                }
             }
         }
         Ok(())
     }
+}
+
+fn populate_typed<T: Slot>(
+    slots: &[T],
+    corpus: &Corpus,
+    watermark: &mut u64,
+    floor: u64,
+    pool: &mut [StripeCollector],
+) -> Result<usize> {
+    let dom = corpus.spans.len();
+    let max_len = corpus.max_token_length;
+    let workers = rayon::current_num_threads().max(1);
+    let cuts = if dom <= 256 {
+        corpus.cuts.clone()
+    } else {
+        compute_cuts(slots, 0, slots.len(), workers.min(pool.len()).max(1))
+    };
+    let n = cuts.len() - 1;
+
+    let sketch: Option<Vec<u16>> = if dom > 256 && *watermark >= 2 && slots.len() >= 1_000_000 {
+        let cm = (0..n)
+            .into_par_iter()
+            .fold(
+                || vec![0u16; CM_LEN],
+                |mut cm, si| {
+                    let (lo, hi) = (cuts[si], cuts[si + 1]);
+                    let _ = scan_live(&slots[lo..hi], lo, &corpus.spans, &corpus.weights, max_len, |l, r, _, wt| {
+                        let (h1, h2) = cm_buckets(pack_pair(l, r));
+                        let add = wt.min(u64::from(u16::MAX)) as u16;
+                        cm[h1] = cm[h1].saturating_add(add);
+                        if h2 != h1 {
+                            cm[h2] = cm[h2].saturating_add(add);
+                        }
+                        Ok(())
+                    });
+                    cm
+                },
+            )
+            .reduce(
+                || vec![0u16; CM_LEN],
+                |mut a, b| {
+                    a.iter_mut().zip(b.iter()).for_each(|(x, &y)| *x = x.saturating_add(y));
+                    a
+                },
+            );
+        let max_est = u64::from(cm.iter().copied().max().unwrap_or(0));
+        if max_est < u64::from(u16::MAX) && max_est < *watermark {
+            *watermark = max_est.max(floor);
+        }
+        (*watermark >= 2).then_some(cm)
+    } else {
+        None
+    };
+
+    let wm_u16 = (*watermark).min(u64::from(u16::MAX)) as u16;
+    pool[..n].par_iter_mut().enumerate().try_for_each(|(si, col)| -> Result<()> {
+        let (lo, hi) = (cuts[si], cuts[si + 1]);
+        if dom <= 256 {
+            let mut idx_map = vec![u32::MAX; dom * dom];
+            let mut entries: Vec<(u64, u64, PositionsBuilder)> = Vec::new();
+            scan_live(&slots[lo..hi], lo, &corpus.spans, &corpus.weights, max_len, |l, r, pos, wt| {
+                let cell = &mut idx_map[l as usize * dom + r as usize];
+                let ei = if *cell == u32::MAX {
+                    let i = entries.len() as u32;
+                    *cell = i;
+                    entries.push((pack_pair(l, r), 0, PositionsBuilder::default()));
+                    i
+                } else {
+                    *cell
+                } as usize;
+                entries[ei].1 = entries[ei].1.checked_add(wt).ok_or("BPE pair count exceeds u64")?;
+                entries[ei].2.push(pos);
+                Ok(())
+            })?;
+            for (key, count, mut pb) in entries {
+                col.emit(key, count, pb.finish());
+            }
+        } else {
+            let mut states: AHashMap<u64, (u64, PositionsBuilder)> = AHashMap::new();
+            scan_live(&slots[lo..hi], lo, &corpus.spans, &corpus.weights, max_len, |l, r, pos, wt| {
+                let key = pack_pair(l, r);
+                if let Some(cm) = &sketch {
+                    let (h1, h2) = cm_buckets(key);
+                    if cm[h1] < wm_u16 || cm[h2] < wm_u16 {
+                        return Ok(());
+                    }
+                }
+                let st = states.entry(key).or_default();
+                st.0 = st.0.checked_add(wt).ok_or("BPE pair count exceeds u64")?;
+                st.1.push(pos);
+                Ok(())
+            })?;
+            for (key, (count, mut pb)) in states {
+                col.emit(key, count, pb.finish());
+            }
+        }
+        Ok(())
+    })?;
+    Ok(n)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -201,22 +356,10 @@ fn run_stripes<T: Slot>(
     parallel: bool,
 ) -> usize {
     let step = |s: &mut [T], base: usize, col: &mut StripeCollector| {
-        col.slots
-            .iter_mut()
-            .for_each(|v| v.resize(spans.len(), u32::MAX));
+        col.slots.iter_mut().for_each(|v| v.resize(spans.len(), u32::MAX));
         let (lo, hi) = (base as u32, (base + s.len()) as u32);
         for &(pair, id, ref pos) in rules {
-            merge_stripe(
-                s,
-                base,
-                spans,
-                weights,
-                max_len,
-                pair,
-                id,
-                pos.iter_range(lo, hi),
-                col,
-            );
+            merge_stripe(s, base, spans, weights, max_len, pair, id, pos.iter_range(lo, hi), col);
         }
     };
     if !parallel {
@@ -230,129 +373,8 @@ fn run_stripes<T: Slot>(
         rest = t;
     }
     let n = slices.len();
-    slices
-        .into_par_iter()
-        .zip(&mut pool[..n])
-        .for_each(|((base, s), col)| step(s, base, col));
+    slices.into_par_iter().zip(&mut pool[..n]).for_each(|((base, s), col)| step(s, base, col));
     n
-}
-
-fn build_initial<T: Slot>(
-    slots: &[T],
-    corpus: &Corpus,
-    floor: u64,
-) -> Result<Vec<(Shard, Vec<HeapEntry>)>> {
-    let workers = rayon::current_num_threads().max(1);
-    let d = corpus.initial_domain;
-    let target = if d <= 256 {
-        workers
-    } else {
-        slots.len().div_ceil(CHUNK_CAP).max(workers)
-    };
-    let cuts = compute_cuts(slots, 0, slots.len(), target);
-    let pieces: Vec<[Vec<InitFrag>; SHARDS]> = cuts
-        .windows(2)
-        .collect::<Vec<_>>()
-        .into_par_iter()
-        .map(|w| count_initial_chunk(&slots[w[0]..w[1]], w[0], &corpus.weights, d))
-        .collect::<Result<_>>()?;
-
-    let mut routed: Vec<Vec<InitFrag>> = (0..SHARDS).map(|_| Vec::new()).collect();
-    for mut piece in pieces {
-        for (s, bucket) in piece.iter_mut().enumerate() {
-            routed[s].append(bucket);
-        }
-    }
-    routed
-        .into_par_iter()
-        .map(|frags| {
-            let mut map: AHashMap<u64, usize> = AHashMap::new();
-            let mut groups: Vec<(u64, u64, Vec<Positions>)> = Vec::new();
-            for (key, count, pos) in frags {
-                let idx = *map.entry(key).or_insert_with(|| {
-                    let i = groups.len();
-                    groups.push((key, 0, Vec::new()));
-                    i
-                });
-                groups[idx].1 = groups[idx]
-                    .1
-                    .checked_add(count)
-                    .ok_or("BPE pair count exceeds u64")?;
-                groups[idx].2.push(pos);
-            }
-            let mut shard = Shard {
-                pairs: AHashMap::with_capacity(groups.len()),
-                ..Shard::default()
-            };
-            let mut cands = Vec::with_capacity(groups.len());
-            for (key, total, mut parts) in groups {
-                if total >= floor {
-                    shard
-                        .pairs
-                        .insert(key, (total, Positions::concat(&mut parts)));
-                    cands.push((total, Reverse(key)));
-                }
-            }
-            Ok((shard, cands))
-        })
-        .collect()
-}
-
-fn scan_edges<T: Slot>(
-    slice: &[T],
-    start: usize,
-    weights: &WeightRuns,
-    mut visit: impl FnMut(u32, u32, u32, u64) -> Result<()>,
-) -> Result<()> {
-    let (bound, mut run_end, mut wt) = ((start + slice.len()) as u32, 0u32, 1u64);
-    for i in 1..slice.len().saturating_sub(1) {
-        let (l, r) = (slice[i], slice[i + 1]);
-        if l != T::SEP && r != T::SEP {
-            let pos = (start + i) as u32;
-            if pos >= run_end {
-                (wt, run_end) = weights.run_at(pos, bound);
-            }
-            visit(l.to_u32(), r.to_u32(), pos, wt)?;
-        }
-    }
-    Ok(())
-}
-
-fn count_initial_chunk<T: Slot>(
-    slice: &[T],
-    start: usize,
-    weights: &WeightRuns,
-    domain: usize,
-) -> Result<[Vec<InitFrag>; SHARDS]> {
-    let mut out: [Vec<InitFrag>; SHARDS] = std::array::from_fn(|_| Vec::new());
-    if domain <= 256 {
-        let mut states: Vec<(u64, PositionsBuilder)> =
-            (0..domain * domain).map(|_| Default::default()).collect();
-        scan_edges(slice, start, weights, |l, r, pos, wt| {
-            let st = &mut states[l as usize * domain + r as usize];
-            st.0 = st.0.checked_add(wt).ok_or("BPE pair count exceeds u64")?;
-            st.1.push(pos);
-            Ok(())
-        })?;
-        for (idx, (count, mut b)) in states.into_iter().enumerate() {
-            if !b.is_empty() {
-                let key = pack_pair((idx / domain) as u32, (idx % domain) as u32);
-                out[shard_of(key)].push((key, count, b.finish()));
-            }
-        }
-    } else {
-        let mut states: AHashMap<u64, (u64, PositionsBuilder)> = AHashMap::new();
-        scan_edges(slice, start, weights, |l, r, pos, wt| {
-            let st = states.entry(pack_pair(l, r)).or_default();
-            st.0 = st.0.checked_add(wt).ok_or("BPE pair count exceeds u64")?;
-            st.1.push(pos);
-            Ok(())
-        })?;
-        for (key, (count, mut b)) in states {
-            out[shard_of(key)].push((key, count, b.finish()));
-        }
-    }
-    Ok(out)
 }
 
 struct Group {
@@ -371,28 +393,25 @@ pub(super) struct StripeCollector {
 
 impl Default for StripeCollector {
     fn default() -> Self {
-        Self {
-            slots: [Vec::new(), Vec::new()],
-            groups: Vec::new(),
-            shard_mask: 0,
-            by_shard: std::array::from_fn(|_| Vec::new()),
-        }
+        Self { slots: [Vec::new(), Vec::new()], groups: Vec::new(), shard_mask: 0, by_shard: std::array::from_fn(|_| Vec::new()) }
     }
 }
 
 impl StripeCollector {
+    #[inline(always)]
+    fn emit(&mut self, k: u64, w: u64, p: Positions) {
+        let sh = shard_of(k);
+        self.shard_mask |= 1u64 << sh;
+        self.by_shard[sh].push((k, w, p));
+    }
+
     #[inline(always)]
     fn record(&mut self, side: usize, nbr: u32, w: u64, born_pos: Option<u32>) {
         let slot = &mut self.slots[side][nbr as usize];
         let gi = if *slot == u32::MAX {
             let gi = self.groups.len() as u32;
             *slot = gi;
-            self.groups.push(Group {
-                tag: (nbr << 1) | (side as u32),
-                rem_w: 0,
-                born_w: 0,
-                pos: PositionsBuilder::default(),
-            });
+            self.groups.push(Group { tag: (nbr << 1) | (side as u32), rem_w: 0, born_w: 0, pos: PositionsBuilder::default() });
             gi
         } else {
             *slot
@@ -406,37 +425,22 @@ impl StripeCollector {
     }
 
     fn flush_rule(&mut self, (a, b): Pair, id: u32) {
-        let mut emit = |k: u64, d: i64, p: Positions| {
-            let sh = shard_of(k);
-            self.shard_mask |= 1u64 << sh;
-            self.by_shard[sh].push((k, d, p));
-        };
-        for mut g in self.groups.drain(..) {
-            let (side, nbr) = ((g.tag & 1) as usize, g.tag >> 1);
+        for i in 0..self.groups.len() {
+            let (tag, rem_w, born_w, has_pos) = {
+                let g = &self.groups[i];
+                (g.tag, g.rem_w, g.born_w, !g.pos.is_empty())
+            };
+            let (side, nbr) = ((tag & 1) as usize, tag >> 1);
             self.slots[side][nbr as usize] = u32::MAX;
-            if g.rem_w != 0 {
-                emit(
-                    if side == 0 {
-                        pack_pair(nbr, a)
-                    } else {
-                        pack_pair(b, nbr)
-                    },
-                    -(g.rem_w as i64),
-                    Positions::default(),
-                );
+            if rem_w != 0 {
+                self.emit(if side == 0 { pack_pair(nbr, a) } else { pack_pair(b, nbr) }, rem_w, Positions::default());
             }
-            if !g.pos.is_empty() {
-                emit(
-                    if side == 0 {
-                        pack_pair(nbr, id)
-                    } else {
-                        pack_pair(id, nbr)
-                    },
-                    g.born_w as i64,
-                    g.pos.finish(),
-                );
+            if has_pos {
+                let p = self.groups[i].pos.finish();
+                self.emit(if side == 0 { pack_pair(nbr, id) } else { pack_pair(id, nbr) }, born_w, p);
             }
         }
+        self.groups.clear();
     }
 }
 
@@ -472,9 +476,7 @@ fn merge_stripe<T: Slot>(
     let (mut min_pos, mut run_end, mut wt) = (0usize, 0u32, 1u64);
 
     let (mut ring, mut head, mut len) = ([0u32; 16], 0usize, 0usize);
-    while len < 16
-        && let Some(gp) = iter.next()
-    {
+    while len < 16 && let Some(gp) = iter.next() {
         ring[len] = gp;
         len += 1;
     }
@@ -522,46 +524,53 @@ fn merge_stripe<T: Slot>(
 }
 
 impl Shard {
-    fn commit(&mut self, floor: u64) -> Result<Vec<HeapEntry>> {
+    fn commit(&mut self, watermark: u64) -> Result<Vec<(u64, u64)>> {
         let mut active = 0usize;
-        for (key, delta, pos) in self.inbox.drain(..) {
-            if pos.len() == 0
-                && let Some(entry) = self.pairs.get_mut(&key)
-            {
-                let next = (entry.0 as i64) + delta;
-                if next < floor as i64 {
-                    self.pairs.remove(&key);
-                } else {
-                    entry.0 = next as u64;
-                }
+        for i in 0..self.inbox.len() {
+            if self.inbox[i].2.len() == 0 {
                 continue;
             }
+            let (key, w, pos) = std::mem::take(&mut self.inbox[i]);
             let bi = *self.born_map.entry(key).or_insert_with(|| {
                 let idx = active;
                 active += 1;
                 if idx == self.born_list.len() {
-                    self.born_list.push((key, 0, Vec::new()));
+                    self.born_list.push((key, 0, 0, Vec::new()));
                 } else {
                     self.born_list[idx].0 = key;
                     self.born_list[idx].1 = 0;
+                    self.born_list[idx].2 = 0;
                 }
                 idx
             });
-            self.born_list[bi].1 += delta;
-            if pos.len() > 0 {
-                self.born_list[bi].2.push(pos);
+            self.born_list[bi].1 = self.born_list[bi].1.checked_add(w).ok_or("BPE pair count exceeds u64")?;
+            self.born_list[bi].3.push(pos);
+        }
+        for (key, rem, _) in self.inbox.drain(..) {
+            if rem == 0 {
+                continue;
+            }
+            if let Some(entry) = self.pairs.get_mut(&key) {
+                if entry.0 <= rem || entry.0 - rem < watermark {
+                    self.pairs.remove(&key);
+                } else {
+                    entry.0 -= rem;
+                }
+            } else if active > 0 && let Some(&bi) = self.born_map.get(&key) {
+                self.born_list[bi].2 += rem;
             }
         }
 
         let (mut out, big) = (Vec::new(), active > 16);
         for i in 0..active {
-            let (key, signed, ref mut parts) = self.born_list[i];
+            let (key, add, sub, ref mut parts) = self.born_list[i];
             if !big {
                 self.born_map.remove(&key);
             }
-            if signed >= floor as i64 && !parts.is_empty() {
-                let total = signed as u64;
-                shard_insert(&mut self.pairs, &mut out, key, total, parts);
+            if add > sub && add - sub >= watermark && !parts.is_empty() {
+                let total = add - sub;
+                self.pairs.insert(key, (total, Positions::concat(parts)));
+                out.push((key, total));
             }
             parts.clear();
         }
@@ -570,16 +579,4 @@ impl Shard {
         }
         Ok(out)
     }
-}
-
-#[inline]
-fn shard_insert(
-    pairs: &mut AHashMap<u64, (u64, Positions)>,
-    out: &mut Vec<HeapEntry>,
-    key: u64,
-    total: u64,
-    parts: &mut [Positions],
-) {
-    pairs.insert(key, (total, Positions::concat(parts)));
-    out.push((total, Reverse(key)));
 }
