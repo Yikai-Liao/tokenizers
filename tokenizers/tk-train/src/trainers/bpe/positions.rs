@@ -1,22 +1,16 @@
-//! Inline-first gap-compressed occurrence lists with compact single/multi-chunk storage.
+//! Inline-first gap-compressed occurrence lists with single-box and multi-stripe storage.
 
 const INLINE_CAP: usize = 21;
+type Stripe = (u32, u32, Box<[u8]>);
 
 #[derive(Clone)]
 pub(super) enum Positions {
     Inline(u8, u8, [u8; INLINE_CAP]),
-    Chunks(u32, Box<[Chunk]>),
+    Single(u32, Box<[u8]>),
+    Stripes(u32, Box<[Stripe]>),
 }
 
 const _: [(); 24] = [(); std::mem::size_of::<Positions>()];
-
-#[derive(Clone)]
-pub(super) struct Chunk {
-    first: u32,
-    last: u32,
-    len: u32,
-    bytes: Box<[u8]>,
-}
 
 impl Default for Positions {
     fn default() -> Self {
@@ -27,25 +21,32 @@ impl Default for Positions {
 impl Positions {
     #[inline]
     pub(super) fn len(&self) -> usize {
-        match self {
-            Self::Inline(len, ..) => *len as usize,
-            Self::Chunks(total, _) => *total as usize,
+        match *self {
+            Self::Inline(len, ..) => len as usize,
+            Self::Single(n, _) | Self::Stripes(n, _) => n as usize,
         }
     }
 
     pub(super) fn iter_range(&self, start: u32, end: u32) -> RangeIter<'_> {
         match self {
             Self::Inline(len, used, bytes) => RangeIter {
-                chunks: &[],
                 bytes: &bytes[..*used as usize],
                 rem: u32::from(*len),
                 fresh: true,
-                cur: 0,
                 start,
                 end,
+                ..RangeIter::default()
             },
-            Self::Chunks(_, list) => RangeIter {
-                chunks: &list[list.partition_point(|c| c.last < start)..],
+            Self::Single(len, bytes) => RangeIter {
+                bytes,
+                rem: *len,
+                fresh: true,
+                start,
+                end,
+                ..RangeIter::default()
+            },
+            Self::Stripes(_, list) => RangeIter {
+                stripes: &list[list.partition_point(|c| c.0 < start)..],
                 start,
                 end,
                 ..RangeIter::default()
@@ -55,11 +56,8 @@ impl Positions {
 
     pub(super) fn concat(parts: &mut [Self]) -> Self {
         let total: u32 = parts.iter().map(|p| p.len() as u32).sum();
-        if total == 0 {
-            return Self::default();
-        }
-        if parts.iter().filter(|p| p.len() > 0).count() == 1 {
-            return std::mem::take(parts.iter_mut().find(|p| p.len() > 0).unwrap());
+        if total == 0 || parts.len() <= 1 {
+            return parts.first_mut().map(std::mem::take).unwrap_or_default();
         }
         if total <= 128 {
             let mut b = PositionsBuilder::default();
@@ -75,27 +73,25 @@ impl Positions {
             match std::mem::take(p) {
                 Self::Inline(0, ..) => {}
                 Self::Inline(len, used, bytes) => {
-                    let raw = &bytes[..used as usize];
-                    let mut s = raw;
-                    let first = decode_u32(&mut s);
-                    let last = (1..len).fold(first, |a, _| a + decode_u32(&mut s));
-                    out.push(Chunk {
-                        first,
-                        last,
-                        len: u32::from(len),
-                        bytes: raw.into(),
-                    });
+                    let raw: Box<[u8]> = bytes[..used as usize].into();
+                    out.push((last_of(u32::from(len), &raw), u32::from(len), raw));
                 }
-                Self::Chunks(_, list) => out.extend(list.into_vec()),
+                Self::Single(len, raw) => out.push((last_of(len, &raw), len, raw)),
+                Self::Stripes(_, list) => out.extend(list.into_vec()),
             }
         }
-        Self::Chunks(total, out.into_boxed_slice())
+        Self::Stripes(total, out.into_boxed_slice())
     }
+}
+
+fn last_of(len: u32, mut s: &[u8]) -> u32 {
+    let first = decode_u32(&mut s);
+    (1..len).fold(first, |a, _| a + decode_u32(&mut s))
 }
 
 #[derive(Default)]
 pub(super) struct RangeIter<'a> {
-    chunks: &'a [Chunk],
+    stripes: &'a [Stripe],
     bytes: &'a [u8],
     rem: u32,
     fresh: bool,
@@ -110,12 +106,8 @@ impl Iterator for RangeIter<'_> {
     fn next(&mut self) -> Option<u32> {
         loop {
             if self.rem == 0 {
-                let (c, rest) = self.chunks.split_first()?;
-                if c.first >= self.end {
-                    self.chunks = &[];
-                    return None;
-                }
-                (self.chunks, self.bytes, self.rem, self.fresh) = (rest, &c.bytes, c.len, true);
+                let ((_, len, raw), rest) = self.stripes.split_first()?;
+                (self.stripes, self.bytes, self.rem, self.fresh) = (rest, raw, *len, true);
             }
             self.rem -= 1;
             let d = decode_u32(&mut self.bytes);
@@ -125,7 +117,7 @@ impl Iterator for RangeIter<'_> {
                 self.cur + d
             };
             if self.cur >= self.end {
-                self.chunks = &[];
+                self.stripes = &[];
                 self.rem = 0;
                 return None;
             }
@@ -140,7 +132,6 @@ impl Iterator for RangeIter<'_> {
 pub(super) struct PositionsBuilder {
     inline: [u8; INLINE_CAP],
     bytes: Vec<u8>,
-    first: u32,
     last: u32,
     len: u32,
     used: u8,
@@ -154,12 +145,7 @@ impl PositionsBuilder {
 
     #[inline]
     pub(super) fn push(&mut self, pos: u32) {
-        let v = if self.len == 0 {
-            self.first = pos;
-            pos
-        } else {
-            pos - self.last
-        };
+        let v = if self.len == 0 { pos } else { pos - self.last };
         self.last = pos;
         self.len += 1;
         if (self.used as usize) <= INLINE_CAP - 5 {
@@ -190,16 +176,7 @@ impl PositionsBuilder {
         if used != u8::MAX {
             return Positions::Inline(len as u8, used, self.inline);
         }
-        let bytes = std::mem::take(&mut self.bytes).into_boxed_slice();
-        Positions::Chunks(
-            len,
-            Box::new([Chunk {
-                first: self.first,
-                last: self.last,
-                len,
-                bytes,
-            }]),
-        )
+        Positions::Single(len, std::mem::take(&mut self.bytes).into_boxed_slice())
     }
 }
 

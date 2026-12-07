@@ -13,7 +13,7 @@ pub(super) fn train_reuse<S: AsRef<str> + Sync>(
     trainer: &BpeTrainer,
     entries: &[(S, u64)],
 ) -> Result<(Vocab, Merges, Vec<AddedToken>)> {
-    let (mut w2id, mut id2w) = trainer.init_vocab(entries);
+    let (mut w2id, mut id2w) = trainer.init_vocab_sequential(entries);
     let (mut words, mut buf) = (Vec::with_capacity(entries.len()), String::new());
     for (text, count) in entries {
         let mut word = Word::new();

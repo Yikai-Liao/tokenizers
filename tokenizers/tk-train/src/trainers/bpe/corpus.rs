@@ -1,7 +1,7 @@
-//! Fixed-coordinate dual-endpoint BPE corpus with narrow `u16` / wide `u32` storage.
+//! Fixed-coordinate dual-endpoint BPE corpus with parallel 4-role affix & word layout.
 
-use super::BpeTrainer;
 use super::word::WithFirstLastIterator;
+use super::{BpeTrainer, intern_token};
 use crate::progress::ProgressBar;
 use ahash::AHashMap;
 use compact_str::CompactString;
@@ -119,6 +119,11 @@ impl WeightRuns {
     }
 }
 
+#[inline(always)]
+fn char_role(bi: usize, c: char, end: usize) -> usize {
+    usize::from(bi > 0) | (usize::from(bi + c.len_utf8() == end) << 1)
+}
+
 impl Corpus {
     pub(super) fn scan_live<T: Slot>(
         &self,
@@ -152,95 +157,209 @@ impl Corpus {
     pub(super) fn build<S: AsRef<str> + Sync>(
         trainer: &BpeTrainer,
         entries: &[(S, u64)],
-        w2id: &mut AHashMap<CompactString, u32>,
-        id2w: &mut Vec<CompactString>,
         progress: &Option<ProgressBar>,
-    ) -> Result<Self> {
-        let has = |o: &Option<String>| o.as_deref().is_some_and(|s| !s.is_empty());
-        let has_affix = has(&trainer.continuing_subword_prefix) || has(&trainer.end_of_word_suffix);
-        trainer.update_progress(progress, entries.len(), "Tokenize words");
+    ) -> Result<(AHashMap<CompactString, u32>, Vec<CompactString>, Self)> {
+        let pre = trainer.continuing_subword_prefix.as_deref().unwrap_or("");
+        let suf = trainer.end_of_word_suffix.as_deref().unwrap_or("");
+        let has_affix = !pre.is_empty() || !suf.is_empty();
         let workers = rayon::current_num_threads().max(1);
-        let mut spans = vec![0u32; id2w.len()];
+        trainer.update_progress(progress, entries.len(), "Tokenize words");
 
-        let (slots, weights) = if !has_affix {
-            let mut bmp = vec![SEP; 1 << 16];
-            for (id, tok) in id2w.iter().enumerate() {
-                let mut cs = tok.chars();
-                if let (Some(c), None) = (cs.next(), cs.next())
-                    && (c as u32) < (1 << 16)
-                {
-                    bmp[c as usize] = id as u32;
-                }
+        let (w2id, id2w, slots, weights, mut spans) = if trainer.limit_alphabet.is_none() {
+            let (sh, rm) = if has_affix { (2usize, 3usize) } else { (0, 0) };
+            let dec = [false, !pre.is_empty(), !suf.is_empty(), has_affix];
+            let bmp_words = 1024usize << sh;
+            let (mut w2id, mut id2w) = (
+                AHashMap::with_capacity(trainer.vocab_size),
+                Vec::with_capacity(trainer.vocab_size),
+            );
+            for t in &trainer.special_tokens {
+                let _ = intern_token(&t.content, &mut w2id, &mut id2w)?;
             }
-            let lookup = |c: char| -> Option<u32> {
-                if (c as u32) < (1 << 16) {
-                    (bmp[c as usize] != SEP).then_some(bmp[c as usize])
-                } else {
-                    w2id.get(c.encode_utf8(&mut [0; 4])).copied()
-                }
-            };
             let chunk = entries.len().div_ceil(workers * 4).max(1);
             let parts: Vec<_> = entries
                 .par_chunks(chunk)
                 .enumerate()
                 .map(|(ci, slice)| {
-                    let (mut seen, mut heavy, mut unit) =
-                        (vec![false; spans.len()], Vec::new(), Vec::new());
+                    let mut bmp = vec![0u64; bmp_words];
+                    let mut high = AHashMap::<(char, u8), (usize, u32)>::new();
+                    let mut first_dec = Vec::<((usize, u32), char, u8)>::new();
+                    let (mut heavy, mut unit) = (Vec::new(), Vec::new());
                     for (off, (word, weight)) in slice.iter().enumerate() {
+                        let g_idx = ci * chunk + off;
+                        let s = word.as_ref();
                         let mut len = 0u32;
-                        for c in word.as_ref().chars() {
-                            if let Some(id) = lookup(c) {
-                                seen[id as usize] = true;
+                        if !has_affix {
+                            for c in s.chars() {
+                                let u = c as u32;
+                                if u < 65_536 {
+                                    bmp[(u >> 6) as usize] |= 1u64 << (u & 63);
+                                } else {
+                                    high.entry((c, 0)).or_insert((g_idx, len));
+                                }
+                                len += 1;
+                            }
+                        } else {
+                            let end = s.len();
+                            for (bi, c) in s.char_indices() {
+                                let r = char_role(bi, c, end);
+                                let u = c as u32;
+                                if u < 65_536 {
+                                    let idx = ((u as usize) << 2) | r;
+                                    let mask = 1u64 << (idx & 63);
+                                    let cell = &mut bmp[idx >> 6];
+                                    if (*cell & mask) == 0 {
+                                        *cell |= mask;
+                                        if dec[r] {
+                                            first_dec.push(((g_idx, len), c, r as u8));
+                                        }
+                                    }
+                                } else {
+                                    high.entry((c, r as u8)).or_insert((g_idx, len));
+                                }
                                 len += 1;
                             }
                         }
                         if len >= 2 && *weight > 0 {
-                            [&mut heavy, &mut unit][usize::from(*weight == 1)].push((
-                                ci * chunk + off,
-                                len,
-                                *weight,
-                            ));
+                            [&mut heavy, &mut unit][usize::from(*weight == 1)]
+                                .push((g_idx, len, *weight));
                         }
                     }
                     if let Some(p) = progress {
                         p.inc(slice.len() as u64);
                     }
-                    (heavy, unit, seen)
+                    (bmp, high, first_dec, heavy, unit)
                 })
                 .collect();
-            let mut words =
-                Vec::with_capacity(parts.iter().map(|(h, u, _)| h.len() + u.len()).sum());
-            for (h, _, seen) in &parts {
-                for (id, &hit) in seen.iter().enumerate() {
-                    if hit {
-                        spans[id] = 1;
+
+            let mut seen_bmp = vec![0u64; bmp_words];
+            let mut first_map = AHashMap::<(char, u8), (usize, u32)>::new();
+            let mut words = Vec::with_capacity(parts.iter().map(|p| p.3.len() + p.4.len()).sum());
+            for (b, h, fd, heavy, _) in &parts {
+                seen_bmp
+                    .iter_mut()
+                    .zip(b.iter())
+                    .for_each(|(x, &y)| *x |= y);
+                for (&k, &pos) in h {
+                    let e = first_map.entry(k).or_insert(pos);
+                    if pos < *e {
+                        *e = pos;
                     }
                 }
-                words.extend_from_slice(h);
+                for &(pos, c, r) in fd {
+                    let e = first_map.entry((c, r)).or_insert(pos);
+                    if pos < *e {
+                        *e = pos;
+                    }
+                }
+                words.extend_from_slice(heavy);
+            }
+
+            let mut cmap: AHashMap<char, bool> = trainer
+                .initial_alphabet
+                .iter()
+                .map(|&c| (c, false))
+                .collect();
+            for (wi, &word_bits) in seen_bmp.iter().enumerate() {
+                if word_bits == 0 {
+                    continue;
+                }
+                if !has_affix {
+                    let mut m = word_bits;
+                    while m != 0 {
+                        if let Some(c) = char::from_u32(wi as u32 * 64 + m.trailing_zeros()) {
+                            cmap.insert(c, true);
+                        }
+                        m &= m - 1;
+                    }
+                } else {
+                    for sub in 0..16usize {
+                        let nib = ((word_bits >> (sub * 4)) & 0xF) as u8;
+                        if nib != 0
+                            && let Some(c) = char::from_u32((wi * 16 + sub) as u32)
+                        {
+                            let active = (0..4).any(|r| (nib & (1 << r)) != 0 && !dec[r]);
+                            cmap.insert(c, active);
+                        }
+                    }
+                }
+            }
+            for &(c, r) in first_map.keys() {
+                if (c as u32) >= 65_536 {
+                    *cmap.entry(c).or_insert(false) |= !dec[r as usize];
+                }
+            }
+            let mut chars: Vec<_> = cmap.into_iter().collect();
+            chars.sort_unstable_by_key(|&(c, _)| c as u32);
+            let mut bmp_id = vec![SEP; 65_536 << sh];
+            let mut high_id = AHashMap::<(char, u8), u32>::new();
+            let (mut spans, mut utf8, mut buf) = (vec![0u32; id2w.len()], [0u8; 4], String::new());
+            for (c, active) in chars {
+                let (id, _) = intern_token(c.encode_utf8(&mut utf8), &mut w2id, &mut id2w)?;
+                spans.resize(spans.len().max(id as usize + 1), 0);
+                spans[id as usize] |= u32::from(active);
+                for (r, &is_dec) in dec.iter().enumerate().take(1 << sh) {
+                    if !is_dec {
+                        if (c as u32) < 65_536 {
+                            bmp_id[((c as usize) << sh) | r] = id;
+                        } else {
+                            high_id.insert((c, r as u8), id);
+                        }
+                    }
+                }
+            }
+            if has_affix {
+                let mut dec_list: Vec<_> = first_map
+                    .into_iter()
+                    .filter(|&((_, r), _)| dec[r as usize])
+                    .map(|((c, r), pos)| (pos, c, r))
+                    .collect();
+                dec_list.sort_unstable_by_key(|&(pos, _, _)| pos);
+                for (_, c, r) in dec_list {
+                    let p = if (r & 1) != 0 { pre } else { "" };
+                    let s = if (r & 2) != 0 { suf } else { "" };
+                    buf.clear();
+                    buf.extend([p, c.encode_utf8(&mut utf8), s]);
+                    let (id, _) = intern_token(&buf, &mut w2id, &mut id2w)?;
+                    spans.resize(spans.len().max(id as usize + 1), 0);
+                    spans[id as usize] = 1;
+                    if (c as u32) < 65_536 {
+                        bmp_id[((c as usize) << sh) | (r as usize)] = id;
+                    } else {
+                        high_id.insert((c, r), id);
+                    }
+                }
             }
             if workers > 1 {
                 words.par_sort_unstable_by_key(|&(_, _, w)| Reverse(w));
             } else {
                 words.sort_unstable_by_key(|&(_, _, w)| Reverse(w));
             }
-            for (_, mut u, _) in parts {
+            for (_, _, _, _, mut u) in parts {
                 words.append(&mut u);
             }
             let (total_len, weights) = layout_words(&mut words)?;
             let bound = id2w.len().max(trainer.vocab_size).max(spans.len());
-            (
-                build_slots!(total_len, bound, |b| fill_plain(
-                    &mut b, &words, entries, &lookup, workers
-                )),
-                weights,
-            )
+            let lookup = |c: char, r: usize| -> u32 {
+                if (c as u32) < 65_536 {
+                    bmp_id[((c as usize) << sh) | (r & rm)]
+                } else {
+                    high_id[&(c, (r & rm) as u8)]
+                }
+            };
+            let slots = build_slots!(total_len, bound, |b| fill_fast(
+                &mut b, &words, entries, &lookup, has_affix, workers
+            ));
+            (w2id, id2w, slots, weights, spans)
         } else {
+            let (mut w2id, mut id2w) = trainer.init_vocab_sequential(entries);
+            let mut spans = vec![0u32; id2w.len()];
             let (mut flat, mut words, mut buf) = (Vec::new(), Vec::new(), String::new());
             for (word, weight) in entries {
                 let (off, mut len) = (flat.len(), 0u32);
                 for (first, last, c) in word.as_ref().chars().with_first_and_last() {
-                    if let Some(id) =
-                        trainer.intern_initial_char(c, first, last, &mut buf, w2id, id2w)?
+                    if let Some(id) = trainer
+                        .intern_initial_char(c, first, last, &mut buf, &mut w2id, &mut id2w)?
                     {
                         spans.resize(spans.len().max(id as usize + 1), 0);
                         spans[id as usize] = 1;
@@ -265,7 +384,7 @@ impl Corpus {
                     }
                 }
             });
-            (slots, weights)
+            (w2id, id2w, slots, weights, spans)
         };
         trainer.finalize_progress(progress, entries.len(), "Tokenize words");
         let target = if workers <= 1 {
@@ -275,13 +394,17 @@ impl Corpus {
         };
         let cuts = with_slots!(&slots, |v| compute_cuts(v, target));
         spans.reserve(trainer.vocab_size.saturating_sub(spans.len()));
-        Ok(Self {
-            slots,
-            cuts,
-            weights,
-            spans,
-            max_token_length: trainer.max_token_length.unwrap_or(usize::MAX),
-        })
+        Ok((
+            w2id,
+            id2w,
+            Self {
+                slots,
+                cuts,
+                weights,
+                spans,
+                max_token_length: trainer.max_token_length.unwrap_or(usize::MAX),
+            },
+        ))
     }
 
     #[inline]
@@ -303,9 +426,7 @@ fn layout_words<T>(words: &mut [(T, u32, u64)]) -> Result<(usize, WeightRuns)> {
         let next = pos
             .checked_add(*slot as usize + 1)
             .ok_or("BPE corpus exceeds usize")?;
-        if next > u32::MAX as usize {
-            return Err("BPE corpus exceeds u32 coordinate domain".into());
-        }
+        u32::try_from(next).map_err(|_| "BPE corpus exceeds u32 coordinate domain")?;
         if runs.last().map(|r| r.1) != Some(*weight) {
             runs.push((pos as u32, *weight));
         }
@@ -319,11 +440,12 @@ fn layout_words<T>(words: &mut [(T, u32, u64)]) -> Result<(usize, WeightRuns)> {
     Ok((pos, WeightRuns { runs, unit_start }))
 }
 
-fn fill_plain<T: Slot, S: AsRef<str> + Sync, F: Fn(char) -> Option<u32> + Sync>(
+fn fill_fast<T: Slot, S: AsRef<str> + Sync, F: Fn(char, usize) -> u32 + Sync>(
     buf: &mut [T],
     words: &[(usize, u32, u64)],
     entries: &[(S, u64)],
     lookup: &F,
+    has_affix: bool,
     workers: usize,
 ) {
     if words.is_empty() {
@@ -342,14 +464,24 @@ fn fill_plain<T: Slot, S: AsRef<str> + Sync, F: Fn(char) -> Option<u32> + Sync>(
     }
     slices.into_par_iter().for_each(|(wc, out)| {
         let mut j = 0;
-        for &(idx, _, _) in wc {
-            for c in entries[idx].0.as_ref().chars() {
-                if let Some(id) = lookup(c) {
-                    out[j] = T::from_u32(id);
+        if !has_affix {
+            for &(idx, _, _) in wc {
+                for c in entries[idx].0.as_ref().chars() {
+                    out[j] = T::from_u32(lookup(c, 0));
                     j += 1;
                 }
+                j += 1;
             }
-            j += 1;
+        } else {
+            for &(idx, _, _) in wc {
+                let s = entries[idx].0.as_ref();
+                let end = s.len();
+                for (bi, c) in s.char_indices() {
+                    out[j] = T::from_u32(lookup(c, char_role(bi, c, end)));
+                    j += 1;
+                }
+                j += 1;
+            }
         }
     });
 }

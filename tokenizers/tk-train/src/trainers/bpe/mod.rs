@@ -10,20 +10,21 @@ mod positions;
 mod word;
 #[cfg(feature = "parity-aware-bpe")]
 pub use parity_trainer::{ParityBpeTrainer, ParityBpeTrainerBuilder, ParityVariant};
+#[cfg(feature = "parity-aware-bpe")]
+use word::{WithFirstLastIterator, Word};
 
 use crate::Trainer;
 use crate::progress::{ProgressBar, ProgressFormat, ProgressStyle};
 use ahash::{AHashMap, AHashSet};
 use compact_str::CompactString;
-use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use tk_encode::Result;
 use tk_encode::models::bpe::{BPE, BpeConfig, Merges, Pair, Vocab};
 use tk_encode::vocab::bucket_added_vocabulary::AddedToken;
-#[cfg(feature = "parity-aware-bpe")]
-use word::{WithFirstLastIterator, Word};
 
+/// Builder for [`BpeTrainer`].
+#[derive(Debug, Clone)]
 pub struct BpeTrainerBuilder(BpeTrainer);
 
 impl Default for BpeTrainerBuilder {
@@ -71,6 +72,21 @@ impl BpeTrainerBuilder {
     }
 }
 
+/// Trains a [`BPE`] model from word counts or token sequences.
+///
+/// ```
+/// use tk_encode::models::bpe::{BPE, BpeConfig};
+/// use tk_train::{BpeTrainer, Trainer};
+///
+/// let mut trainer = BpeTrainer::default();
+/// trainer.show_progress = false;
+/// trainer.feed(["Hello", "World"].iter(), |s| Ok(vec![s.to_owned()])).unwrap();
+/// let (vocab, merges, _) = trainer.train_vocab().unwrap();
+/// let mut config = BpeConfig::default();
+/// config.vocab = vocab;
+/// config.merges = merges;
+/// let _model = BPE::from_config(config).unwrap();
+/// ```
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Eq)]
 pub struct BpeTrainer {
@@ -160,7 +176,7 @@ impl BpeTrainer {
         self.emit_json_progress(message, 0, len);
     }
 
-    pub(super) fn init_vocab<S: AsRef<str> + Sync>(
+    pub(super) fn init_vocab_sequential<S: AsRef<str>>(
         &self,
         entries: &[(S, u64)],
     ) -> (AHashMap<CompactString, u32>, Vec<CompactString>) {
@@ -171,71 +187,27 @@ impl BpeTrainer {
         for token in &self.special_tokens {
             let _ = intern_token(&token.content, &mut w2id, &mut id2w);
         }
+        let mut alphabet: AHashMap<char, usize> = AHashMap::new();
+        for (word, count) in entries {
+            for c in word.as_ref().chars() {
+                *alphabet.entry(c).or_default() += *count as usize;
+            }
+        }
+        for &c in &self.initial_alphabet {
+            alphabet.insert(c, usize::MAX);
+        }
+        let mut kept: Vec<_> = alphabet.into_iter().collect();
+        let to_remove = kept
+            .len()
+            .saturating_sub(self.limit_alphabet.unwrap_or(usize::MAX));
+        if to_remove > 0 {
+            kept.sort_unstable_by_key(|k| k.1);
+            kept.drain(..to_remove);
+        }
+        kept.sort_unstable_by_key(|k| k.0 as u32);
         let mut utf8 = [0u8; 4];
-        if let Some(limit) = self.limit_alphabet {
-            let mut alphabet: AHashMap<char, usize> = AHashMap::new();
-            for (word, count) in entries {
-                for c in word.as_ref().chars() {
-                    *alphabet.entry(c).or_default() += *count as usize;
-                }
-            }
-            for &c in &self.initial_alphabet {
-                *alphabet.entry(c).or_default() = usize::MAX;
-            }
-            let mut kept: Vec<_> = alphabet.into_iter().collect();
-            let to_remove = kept.len().saturating_sub(limit);
-            if to_remove > 0 {
-                kept.sort_unstable_by_key(|k| k.1);
-                kept.drain(..to_remove);
-            }
-            kept.sort_unstable_by_key(|k| k.0 as u32);
-            for (c, _) in kept {
-                let _ = intern_token(c.encode_utf8(&mut utf8), &mut w2id, &mut id2w);
-            }
-        } else {
-            let chunk = entries
-                .len()
-                .div_ceil(rayon::current_num_threads().max(1) * 4)
-                .max(1);
-            let add_char = |b: &mut [u64; 1024], h: &mut AHashSet<char>, c: char| {
-                let u = c as u32;
-                if u < 65_536 {
-                    b[(u >> 6) as usize] |= 1u64 << (u & 63)
-                } else {
-                    h.insert(c);
-                }
-            };
-            let empty = || (Box::new([0u64; 1024]), AHashSet::new());
-            let (mut bmp, mut high) = entries
-                .par_chunks(chunk)
-                .fold(empty, |(mut b, mut h), sl| {
-                    sl.iter()
-                        .flat_map(|(w, _)| w.as_ref().chars())
-                        .for_each(|c| add_char(&mut b, &mut h, c));
-                    (b, h)
-                })
-                .reduce(empty, |(mut b0, mut h0), (b1, h1)| {
-                    b0.iter_mut().zip(b1.iter()).for_each(|(x, y)| *x |= *y);
-                    h0.extend(h1);
-                    (b0, h0)
-                });
-            self.initial_alphabet
-                .iter()
-                .for_each(|&c| add_char(&mut bmp, &mut high, c));
-            let mut astral: Vec<char> = high.into_iter().collect();
-            astral.sort_unstable();
-            for (wi, &w) in bmp.iter().enumerate() {
-                let mut m = w;
-                while m != 0 {
-                    if let Some(c) = char::from_u32((wi as u32) * 64 + m.trailing_zeros()) {
-                        let _ = intern_token(c.encode_utf8(&mut utf8), &mut w2id, &mut id2w);
-                    }
-                    m &= m - 1;
-                }
-            }
-            for c in astral {
-                let _ = intern_token(c.encode_utf8(&mut utf8), &mut w2id, &mut id2w);
-            }
+        for (c, _) in kept {
+            let _ = intern_token(c.encode_utf8(&mut utf8), &mut w2id, &mut id2w);
         }
         (w2id, id2w)
     }
@@ -324,8 +296,7 @@ impl BpeTrainer {
         init_wm: Option<u64>,
     ) -> Result<(Vocab, Merges, Vec<AddedToken>)> {
         let progress = self.setup_progress();
-        let (mut w2id, mut id2w) = self.init_vocab(entries);
-        let mut corpus = corpus::Corpus::build(self, entries, &mut w2id, &mut id2w, &progress)?;
+        let (mut w2id, mut id2w, mut corpus) = corpus::Corpus::build(self, entries, &progress)?;
 
         self.update_progress(&progress, entries.len(), "Count pairs");
         let mut index = index::PairIndex::build(&corpus, self.min_frequency, init_wm)?;
@@ -412,11 +383,13 @@ impl Trainer for BpeTrainer {
         Ok(())
     }
 }
+
 #[cfg(test)]
 mod tests {
-    use super::{BpeTrainer, Merges};
+    use super::{BpeTrainer, Merges, fallback};
     use ahash::AHashMap;
     use compact_str::CompactString;
+    use std::collections::HashSet;
     use tk_encode::vocab::bucket_added_vocabulary::AddedToken;
 
     #[test]
@@ -469,8 +442,7 @@ mod tests {
             ("are".into(), 23),
             ("is".into(), 24),
         ]
-        .iter()
-        .cloned()
+        .into_iter()
         .collect();
         assert_eq!(trained_vocab, expected_vocab);
         let expected_merges: Merges = vec![
@@ -569,157 +541,93 @@ mod tests {
             ("한", 20),
             ("은", 18),
         ]
-        .iter()
-        .map(|(k, v)| (k.to_string(), *v))
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
         .collect();
         assert_eq!(trained_vocab, expected_vocab);
     }
 
     #[test]
-    fn parity_matrix_affixes_reuse_specials_limits_and_threads() {
-        let mut reuse_words = AHashMap::new();
-        reuse_words.insert(CompactString::from("🙂猫猫"), 1);
-        reuse_words.insert(CompactString::from("猫a🙂猫猫aaa"), 1);
-        let reuse_trainer = BpeTrainer::builder()
-            .end_of_word_suffix("a".into())
-            .special_tokens(
-                ["ab", "aa", "##a", "a🙂", "ab"]
-                    .into_iter()
-                    .map(|s| AddedToken::from(s, true))
-                    .collect(),
-            )
-            .initial_alphabet(['a', '猫'].into_iter().collect())
-            .limit_alphabet(3)
-            .max_token_length(Some(9))
-            .min_frequency(1)
-            .vocab_size(64)
+    fn parity_affixes_reuse_specials_watermarks_and_fuzz() {
+        // 1. Active-ID reuse + special-token ID 0 reuse + astral UTF-8 + affixes
+        let reuse_entries: Vec<(&str, u64)> =
+            vec![("猫a", 2), ("🙂猫猫a", 5), ("aaa", 4), ("ab", 6)];
+        let t_reuse = BpeTrainer::builder()
             .show_progress(false)
-            .build();
-        let expected_reuse = super::fallback::train_reuse(
-            &reuse_trainer,
-            &reuse_words
-                .iter()
-                .map(|(w, &c)| (w.as_str(), c))
-                .collect::<Vec<_>>(),
-        )
-        .unwrap();
-        let actual_reuse = reuse_trainer.do_train(&reuse_words).unwrap();
-        assert_eq!(actual_reuse.0, expected_reuse.0);
-        assert_eq!(actual_reuse.1, expected_reuse.1);
-        assert_eq!(actual_reuse.0["aaa"], 9);
-        assert_eq!(actual_reuse.0["🙂猫猫a"], 10);
-
-        let mut res_words = AHashMap::new();
-        res_words.insert(CompactString::from("ade"), 6);
-        res_words.insert(CompactString::from("ad"), 4);
-        res_words.insert(CompactString::from("bc"), 6);
-        let res_trainer = BpeTrainer::builder()
-            .special_tokens(vec![AddedToken::from("ad", true)])
+            .vocab_size(32)
             .min_frequency(1)
-            .vocab_size(16)
-            .show_progress(false)
+            .special_tokens(vec![
+                AddedToken::from("ab", true),
+                AddedToken::from("猫a", true),
+            ])
+            .continuing_subword_prefix("##".into())
+            .end_of_word_suffix("</w>".into())
             .build();
-        let exp_res = super::fallback::train_reuse(
-            &res_trainer,
-            &res_words
-                .iter()
-                .map(|(w, &c)| (w.as_str(), c))
-                .collect::<Vec<_>>(),
-        )
-        .unwrap();
-        let act_res = res_trainer.do_train(&res_words).unwrap();
-        assert_eq!(act_res.0, exp_res.0);
-        assert_eq!(act_res.1, exp_res.1);
+        let oracle = fallback::train_reuse(&t_reuse, &reuse_entries).unwrap();
+        let actual = t_reuse.train_slice(&reuse_entries, Some(4)).unwrap();
+        assert_eq!(actual.0, oracle.0);
+        assert_eq!(actual.1, oracle.1);
 
-        let mut cjk = AHashMap::new();
-        for i in 0..600u32 {
-            let c1 = char::from_u32(0x4E00 + (i % 320)).unwrap();
-            let c2 = char::from_u32(0x4E00 + ((i * 7 + 3) % 320)).unwrap();
-            let c3 = char::from_u32(0x4E00 + ((i * 13 + 5) % 320)).unwrap();
-            let w = format!("{c1}{c1}{c1}{c2}{c3}{c1}{c2}");
-            *cjk.entry(CompactString::from(w)).or_default() += u64::from((i % 11) + 1);
-        }
-        for (prefix, max_len) in [(None, None), (Some("##".to_string()), Some(4))] {
-            let mut b = BpeTrainer::builder()
-                .min_frequency(2)
-                .vocab_size(500)
-                .max_token_length(max_len)
-                .show_progress(false);
-            if let Some(p) = prefix {
-                b = b.continuing_subword_prefix(p);
-            }
-            let trainer = b.build();
-            let entries: Vec<_> = cjk.iter().map(|(w, &c)| (w.as_str(), c)).collect();
-            let oracle = super::fallback::train_reuse(&trainer, &entries).unwrap();
-            for threads in [1, 4] {
-                let got = rayon::ThreadPoolBuilder::new()
-                    .num_threads(threads)
-                    .build()
-                    .unwrap()
-                    .install(|| trainer.train_slice(&entries, Some(32)).unwrap());
-                assert_eq!(got.0, oracle.0, "vocab mismatch at {threads} threads");
-                assert_eq!(got.1, oracle.1, "merges mismatch at {threads} threads");
-            }
-        }
-    }
+        // 2. Inactive special-token ID 0 reuse without active-ID fallback
+        let sp0_entries: Vec<(&str, u64)> = vec![("ab", 10), ("abc", 8), ("abcd", 6), ("abab", 7)];
+        let t_sp0 = BpeTrainer::builder()
+            .show_progress(false)
+            .vocab_size(32)
+            .min_frequency(1)
+            .special_tokens(vec![AddedToken::from("ab", true)])
+            .initial_alphabet(HashSet::from(['z', '🙂']))
+            .build();
+        assert_eq!(
+            t_sp0.train_slice(&sp0_entries, Some(8)).unwrap(),
+            fallback::train_reuse(&t_sp0, &sp0_entries).unwrap()
+        );
 
-    #[test]
-    fn batch_priority_prefix_matches_serial_oracle_across_seeds() {
+        // 3. 32-seed randomized fuzzing across 1t vs 4t, multi-stage watermarks, and batching
         for seed in 0..32u64 {
-            let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
-            let mut next_u32 = || {
-                state ^= state >> 12;
-                state ^= state << 25;
-                state ^= state >> 27;
-                (state.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 32) as u32
+            let mut st = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x517cc1b727220a95;
+            let mut next = || {
+                st ^= st >> 12;
+                st ^= st << 25;
+                st ^= st >> 27;
+                st.wrapping_mul(0x2545F4914F6CDD1D)
             };
-            let alphabet = b"abcdef";
-            let mut wc = AHashMap::new();
-            for _ in 0..180 {
-                let len = (next_u32() % 11 + 1) as usize;
-                let s: String = (0..len)
-                    .map(|_| alphabet[(next_u32() as usize) % alphabet.len()] as char)
+            let alphabet = ['a', 'b', 'c', 'd', 'e', '猫', '🙂'];
+            let mut map = AHashMap::<String, u64>::new();
+            for _ in 0..96 {
+                let len = (next() % 9 + 1) as usize;
+                let w: String = (0..len)
+                    .map(|_| alphabet[(next() as usize) % alphabet.len()])
                     .collect();
-                let w = u64::from(next_u32() % 7);
-                *wc.entry(CompactString::from(s)).or_default() += w;
+                *map.entry(w).or_default() += (next() % 25) + 1;
             }
-            let max_len = match seed % 3 {
-                0 => None,
-                1 => Some(4),
-                _ => Some(6),
-            };
+            let entries: Vec<(CompactString, u64)> =
+                map.into_iter().map(|(k, v)| (k.into(), v)).collect();
             let mut b = BpeTrainer::builder()
-                .min_frequency((seed % 2) + 1)
-                .vocab_size(60)
-                .max_token_length(max_len)
-                .special_tokens(vec![
-                    AddedToken::from("ab", true),
-                    AddedToken::from("cde", true),
-                ])
-                .show_progress(false);
-            if seed % 4 == 1 {
-                b = b.continuing_subword_prefix("##".into());
-            } else if seed % 4 == 2 {
-                b = b.end_of_word_suffix("</w>".into());
+                .show_progress(false)
+                .vocab_size(64)
+                .min_frequency((seed % 3) + 1);
+            if seed % 4 == 0 {
+                b = b.limit_alphabet(5);
+            }
+            if seed % 5 == 0 {
+                b = b.max_token_length(Some(4));
             }
             let trainer = b.build();
-            let entries: Vec<_> = wc.iter().map(|(w, &c)| (w.as_str(), c)).collect();
-            let expected = super::fallback::train_reuse(&trainer, &entries).unwrap();
-            for threads in [1, 4] {
-                let actual = rayon::ThreadPoolBuilder::new()
-                    .num_threads(threads)
-                    .build()
-                    .unwrap()
-                    .install(|| trainer.train_slice(&entries, Some(16)).unwrap());
-                assert_eq!(
-                    actual.0, expected.0,
-                    "seed {seed} vocab mismatch ({threads}t)"
-                );
-                assert_eq!(
-                    actual.1, expected.1,
-                    "seed {seed} merges mismatch ({threads}t)"
-                );
-            }
+            let expected = fallback::train_reuse(&trainer, &entries).unwrap();
+            let serial = rayon::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .build()
+                .unwrap()
+                .install(|| trainer.train_slice(&entries, Some(32)).unwrap());
+            let parallel = rayon::ThreadPoolBuilder::new()
+                .num_threads(4)
+                .build()
+                .unwrap()
+                .install(|| trainer.train_slice(&entries, Some(16)).unwrap());
+            assert_eq!(serial.0, expected.0, "vocab mismatch on seed {seed}");
+            assert_eq!(serial.1, expected.1, "merges mismatch on seed {seed}");
+            assert_eq!(parallel.0, expected.0, "4t vocab mismatch on seed {seed}");
+            assert_eq!(parallel.1, expected.1, "4t merges mismatch on seed {seed}");
         }
     }
 }
