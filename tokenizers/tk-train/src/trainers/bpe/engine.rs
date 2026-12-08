@@ -64,35 +64,6 @@ pub(super) type Positions = Vec<u32>;
 type CountMap = AHashMap<CompactString, u64>;
 type Delta = (u64, i64, Positions);
 
-/// Lock-free-fast-path thread-indexed pool bounding scratch state to `workers + 1` instances
-/// while allowing fine-grained `.with_max_len(1)` work stealing across heterogeneous P/E cores.
-struct WorkerPool<T>(Vec<Mutex<T>>);
-
-impl<T> WorkerPool<T> {
-    fn new(workers: usize, mut init: impl FnMut() -> T) -> Self {
-        Self((0..=workers).map(|_| Mutex::new(init())).collect())
-    }
-
-    fn into_vec(self) -> Vec<T> {
-        self.0
-            .into_iter()
-            .map(|m| m.into_inner().unwrap())
-            .collect()
-    }
-
-    #[inline]
-    fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
-        let len = self.0.len();
-        let start = rayon::current_thread_index().map_or(len - 1, |i| i % len);
-        for off in 0..len {
-            if let Ok(mut guard) = self.0[(start + off) % len].try_lock() {
-                return f(&mut guard);
-            }
-        }
-        f(&mut self.0[start].lock().unwrap())
-    }
-}
-
 pub(super) fn count_feed<I, S, F>(iterator: I, process: &F) -> Result<CountMap>
 where
     I: Iterator<Item = S> + Send,
@@ -117,20 +88,20 @@ where
         return Ok(m);
     }
     let hasher = RandomState::new();
-    let locals = WorkerPool::new(workers, || {
-        CountMap::with_capacity_and_hasher(16_384, hasher.clone())
-    });
     let shards: [Mutex<CountMap>; BITS] =
         std::array::from_fn(|_| Mutex::new(CountMap::with_hasher(hasher.clone())));
-    let flush = |local: &mut CountMap| {
-        let mut part: [Vec<(CompactString, u64)>; BITS] = std::array::from_fn(|_| Vec::new());
+    let flush = |local: &mut CountMap, out: &mut [Vec<(CompactString, u64)>; BITS]| {
         for (w, c) in local.drain() {
-            part[(hasher.hash_one(w.as_str()) as usize) & (BITS - 1)].push((w, c));
+            out[(hasher.hash_one(w.as_str()) as usize) & (BITS - 1)].push((w, c));
         }
-        for (sh, src) in shards.iter().zip(part).filter(|(_, s)| !s.is_empty()) {
-            let mut dst = sh.lock().unwrap();
-            for (w, c) in src {
-                *dst.entry(w).or_default() += c;
+        for (sh, b) in shards
+            .iter()
+            .zip(out.iter_mut())
+            .filter(|(_, b)| !b.is_empty())
+        {
+            let mut m = sh.lock().unwrap();
+            for (w, c) in b.drain(..) {
+                *m.entry(w).or_default() += c;
             }
         }
     };
@@ -138,31 +109,39 @@ where
     std::iter::from_fn(|| {
         let take = if warm > 0 {
             warm -= 1;
-            64
+            1
         } else {
-            2048
+            1024
         };
         let batch: Vec<_> = iter.by_ref().take(take).collect();
         (!batch.is_empty()).then_some(batch)
     })
     .par_bridge()
-    .try_for_each(|batch| -> Result<()> {
-        locals.with(|local| -> Result<()> {
+    .try_fold(
+        || {
+            (
+                CountMap::with_hasher(hasher.clone()),
+                std::array::from_fn(|_| Vec::new()),
+            )
+        },
+        |(mut local, mut out), batch| -> Result<_> {
             for seq in batch {
                 for w in process(seq.as_ref())? {
-                    if add(local, w) && local.len() >= 32_768 {
-                        flush(local);
+                    if add(&mut local, w) && local.len() >= 32_768 {
+                        flush(&mut local, &mut out);
                     }
                 }
             }
-            Ok(())
-        })
-    })?;
-    locals.into_vec().into_par_iter().for_each(|mut local| {
+            Ok((local, out))
+        },
+    )
+    .try_for_each(|res| -> Result<()> {
+        let (mut local, mut out) = res?;
         if !local.is_empty() {
-            flush(&mut local);
+            flush(&mut local, &mut out);
         }
-    });
+        Ok(())
+    })?;
     let mut maps = shards.map(|m| m.into_inner().unwrap());
     let extra: usize = maps[1..].iter().map(|m| m.len()).sum();
     let mut out = std::mem::take(&mut maps[0]);
@@ -301,44 +280,41 @@ fn collect_alphabet<S: AsRef<str> + Sync>(
     workers: usize,
     progress: &Option<ProgressBar>,
 ) -> AlphabetScan {
-    let chunk = entries.len().div_ceil(workers * 16).max(64);
-    let char_tables = WorkerPool::new(workers, CharTable::new);
-    let mut parts: Vec<(Vec<WordSlot>, Vec<WordSlot>)> = entries
+    let chunk = entries.len().div_ceil(workers * 4).max(64);
+    let mut parts: Vec<(CharTable, Vec<WordSlot>, Vec<WordSlot>)> = entries
         .par_chunks(chunk)
         .enumerate()
         .with_max_len(1)
         .map(|(ci, slice)| {
-            let (mut hl, mut ul) = (Vec::new(), Vec::new());
-            char_tables.with(|ct| {
-                for (off, (word, weight)) in slice.iter().enumerate() {
-                    let (s, mut len) = (word.as_ref(), 0usize);
-                    for (bi, c) in s.char_indices() {
-                        let role = if has_affix {
-                            char_role(bi, c, s.len())
-                        } else {
-                            0
-                        };
-                        ct.add(c, 1u8 << role, *weight);
-                        len += 1;
-                    }
-                    if len >= 2 && *weight > 0 {
-                        let item = WordSlot {
-                            entry_idx: ci * chunk + off,
-                            offset_or_len: len,
-                            weight: *weight,
-                        };
-                        if *weight > 1 {
-                            hl.push(item);
-                        } else {
-                            ul.push(item);
-                        }
+            let (mut ct, mut hl, mut ul) = (CharTable::new(), Vec::new(), Vec::new());
+            for (off, (word, weight)) in slice.iter().enumerate() {
+                let (s, mut len) = (word.as_ref(), 0usize);
+                for (bi, c) in s.char_indices() {
+                    let role = if has_affix {
+                        char_role(bi, c, s.len())
+                    } else {
+                        0
+                    };
+                    ct.add(c, 1u8 << role, *weight);
+                    len += 1;
+                }
+                if len >= 2 && *weight > 0 {
+                    let item = WordSlot {
+                        entry_idx: ci * chunk + off,
+                        offset_or_len: len,
+                        weight: *weight,
+                    };
+                    if *weight > 1 {
+                        hl.push(item);
+                    } else {
+                        ul.push(item);
                     }
                 }
-            });
+            }
             if let Some(p) = progress {
                 p.inc(slice.len() as u64);
             }
-            (hl, ul)
+            (ct, hl, ul)
         })
         .collect();
 
@@ -346,16 +322,13 @@ fn collect_alphabet<S: AsRef<str> + Sync>(
     for &c in &trainer.initial_alphabet {
         base_ct.add(c, INIT_ALPHA_BIT, 0);
     }
-    for ct in char_tables.into_vec() {
-        base_ct.merge_from(&ct);
-    }
-
-    let mut words = Vec::with_capacity(parts.iter().map(|p| p.0.len() + p.1.len()).sum());
-    for (hl, _) in &mut parts {
+    let mut words = Vec::with_capacity(parts.iter().map(|p| p.1.len() + p.2.len()).sum());
+    for (ct, hl, _) in &mut parts {
+        base_ct.merge_from(ct);
         words.append(hl);
     }
     let heavy = words.len();
-    for (_, mut ul) in parts {
+    for (_, _, mut ul) in parts {
         words.append(&mut ul);
     }
 
@@ -545,7 +518,7 @@ impl Corpus {
         let mut slots = vec![0u32; pos];
         slots[0] = SEP;
         if !words.is_empty() {
-            let group = words.len().div_ceil(workers * 16).max(64);
+            let group = words.len().div_ceil(workers * 4).max(64);
             let (mut slices, mut rest) = (Vec::new(), &mut slots[1..]);
             for (ci, wc) in words.chunks(group).enumerate() {
                 let len = words
@@ -577,7 +550,7 @@ impl Corpus {
         trainer.finalize_progress(progress, entries.len(), "Tokenize words");
 
         let target = if workers > 1 {
-            (workers * 3).min(32)
+            (workers * 4).min((pos >> 14).max(1))
         } else {
             1
         };
@@ -957,12 +930,7 @@ impl PairIndex {
         let workers = rayon::current_num_threads();
         let total_occ: usize = rules.iter().map(|(_, _, p)| p.len()).sum();
         let n = corpus.cuts.len().saturating_sub(1);
-        let ways = if workers <= 1 || n <= 1 || total_occ < workers * 512 {
-            1
-        } else {
-            (total_occ / 1024).clamp(2, n)
-        };
-        let parallel = ways >= 2;
+        let parallel = workers > 1 && n > 1 && total_occ >= workers * 512;
         let min_born = if parallel || collided.is_some() {
             1
         } else {
@@ -1001,25 +969,19 @@ impl PairIndex {
             step(&mut corpus.slots, 0, &mut self.pool[0]);
             1
         } else {
-            let mut slices = Vec::with_capacity(ways);
+            let mut slices = Vec::with_capacity(n);
             let mut rest = corpus.slots.as_mut_slice();
-            let mut prev = 0usize;
-            for g in 0..ways {
-                let end = corpus.cuts[(g + 1) * n / ways];
-                let (h, t) = rest.split_at_mut(end - prev);
-                if !h.is_empty() {
-                    slices.push((prev, h));
-                }
+            for w in corpus.cuts.windows(2) {
+                let (h, t) = rest.split_at_mut(w[1] - w[0]);
+                slices.push((w[0], h));
                 rest = t;
-                prev = end;
             }
-            let active = slices.len();
             slices
                 .into_par_iter()
-                .zip(&mut self.pool[..active])
+                .zip(&mut self.pool[..n])
                 .with_max_len(1)
                 .for_each(|((b, s), col)| step(s, b, col));
-            active
+            n
         };
         if self.commit_pool(active, collided)?
             && let Some(cid) = collided
