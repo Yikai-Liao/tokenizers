@@ -158,41 +158,38 @@ impl BpeTrainer {
         }
     }
 
-    pub(super) fn finalize_progress(&self, p: &Option<ProgressBar>, final_len: usize, stage: &str) {
+    pub(super) fn finalize_progress(&self, p: &Option<ProgressBar>, n: usize, stage: &str) {
         if let Some(p) = p {
-            p.set_length(final_len as u64);
+            p.set_length(n as u64);
             p.finish();
             println!();
         }
-        self.emit_json_progress(stage, final_len, final_len);
+        self.emit_json_progress(stage, n, n);
     }
 
-    pub(super) fn update_progress(
-        &self,
-        p: &Option<ProgressBar>,
-        len: usize,
-        message: &'static str,
-    ) {
+    pub(super) fn update_progress(&self, p: &Option<ProgressBar>, n: usize, msg: &'static str) {
         if let Some(p) = p {
-            p.set_message(message);
-            p.set_length(len as u64);
+            p.set_message(msg);
+            p.set_length(n as u64);
             p.reset();
         }
-        self.emit_json_progress(message, 0, len);
+        self.emit_json_progress(msg, 0, n);
     }
 
     #[inline]
     pub(super) fn format_merge_token(&self, pair: Pair, id2w: &[CompactString]) -> CompactString {
-        let part_a = id2w[pair.0 as usize].as_str();
-        let mut part_b = id2w[pair.1 as usize].as_str();
-        if let Some(prefix) = &self.continuing_subword_prefix
-            && let Some(rest) = part_b.strip_prefix(prefix)
+        let (a, mut b) = (
+            id2w[pair.0 as usize].as_str(),
+            id2w[pair.1 as usize].as_str(),
+        );
+        if let Some(pre) = &self.continuing_subword_prefix
+            && let Some(rest) = b.strip_prefix(pre)
         {
-            part_b = rest;
+            b = rest;
         }
-        let mut out = CompactString::with_capacity(part_a.len() + part_b.len());
-        out.push_str(part_a);
-        out.push_str(part_b);
+        let mut out = CompactString::with_capacity(a.len() + b.len());
+        out.push_str(a);
+        out.push_str(b);
         out
     }
 
@@ -202,9 +199,13 @@ impl BpeTrainer {
         id2w: Vec<CompactString>,
         merges: Vec<(Pair, u32)>,
     ) -> (Vocab, Merges, Vec<AddedToken>) {
+        drop(w2id);
         let s = |id: u32| id2w[id as usize].to_string();
-        let vocab: Vocab = w2id.into_iter().map(|(_, v)| (s(v), v)).collect();
         let merges: Merges = merges.into_iter().map(|(p, _)| (s(p.0), s(p.1))).collect();
+        let mut vocab = Vocab::with_capacity(id2w.len());
+        for (id, tok) in id2w.into_iter().enumerate() {
+            vocab.insert(tok.into_string(), id as u32);
+        }
         (vocab, merges, self.special_tokens.clone())
     }
 
@@ -227,29 +228,29 @@ impl BpeTrainer {
     ) -> Result<(Vocab, Merges, Vec<AddedToken>)> {
         let progress = self.setup_progress();
         let (mut w2id, mut id2w, mut corpus) = engine::Corpus::build(self, entries, &progress)?;
+        let (init_vocab, budget) = (
+            id2w.len() as u32,
+            self.vocab_size.saturating_sub(id2w.len()),
+        );
 
         self.update_progress(&progress, entries.len(), "Count pairs");
-        let mut index = engine::PairIndex::build(&corpus, self.min_frequency, init_wm)?;
+        let mut index =
+            engine::PairIndex::build(&corpus, init_vocab, budget, self.min_frequency, init_wm)?;
         self.finalize_progress(&progress, entries.len(), "Count pairs");
 
         self.update_progress(&progress, self.vocab_size, "Compute merges");
-        let (mut merges, mut batch, mut seen_reuse) = (
-            Vec::new(),
-            Vec::<(Pair, u32, engine::Positions)>::new(),
-            AHashSet::<Pair>::new(),
-        );
+        let (mut merges, mut batch, mut seen_reuse) = (Vec::new(), Vec::new(), AHashSet::new());
         let (mut seen_l, mut seen_r, mut gen_id) = (Vec::new(), Vec::new(), 0u32);
         while w2id.len() < self.vocab_size {
             batch.clear();
-            gen_id = gen_id.wrapping_add(1);
-            if gen_id == 0 {
+            gen_id = gen_id.wrapping_add(1).max(1);
+            if gen_id == 1 {
                 seen_l.fill(0);
                 seen_r.fill(0);
-                gen_id = 1;
             }
             seen_l.resize(id2w.len(), 0);
             seen_r.resize(id2w.len(), 0);
-            let mut lowered = false;
+            let mut collided = None;
             while w2id.len() < self.vocab_size {
                 let Some((pair, _)) = index.peek_certified() else {
                     break;
@@ -262,18 +263,12 @@ impl BpeTrainer {
                     break;
                 }
                 let tok = self.format_merge_token(pair, &id2w);
-                let pre_existed = w2id.contains_key(tok.as_str());
-                if !batch.is_empty() && pre_existed {
-                    break;
-                }
-                if pre_existed && index.lower_to_one(&corpus)? {
-                    lowered = true;
+                if !batch.is_empty() && w2id.contains_key(tok.as_str()) {
                     break;
                 }
                 let (id, existed) = intern_token(&tok, &mut w2id, &mut id2w)?;
                 let (_, pos) = index.pop_certified();
-                seen_l[pair.0 as usize] = gen_id;
-                seen_r[pair.1 as usize] = gen_id;
+                (seen_l[pair.0 as usize], seen_r[pair.1 as usize]) = (gen_id, gen_id);
                 if existed && seen_reuse.is_empty() {
                     seen_reuse.extend(merges.iter().map(|&(p, _)| p));
                 }
@@ -282,11 +277,9 @@ impl BpeTrainer {
                 }
                 batch.push((pair, id, pos));
                 if pair.0 == pair.1 || existed {
+                    collided = existed.then_some(id);
                     break;
                 }
-            }
-            if lowered {
-                continue;
             }
             if batch.is_empty() {
                 if index.advance_watermark(&corpus)? {
@@ -294,7 +287,7 @@ impl BpeTrainer {
                 }
                 break;
             }
-            index.apply_rules(&mut corpus, id2w.len(), &batch)?;
+            index.apply_rules(&mut corpus, id2w.len(), &batch, collided)?;
             if let Some(p) = &progress {
                 p.inc(batch.len() as u64);
             }
