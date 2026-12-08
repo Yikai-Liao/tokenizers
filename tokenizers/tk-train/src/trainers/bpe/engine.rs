@@ -20,11 +20,10 @@
 //!    Initial 1+1 character pairs (`span_sum == 2`) are always counted (`<= 2 || < max_len`),
 //!    whereas merged pairs require `span_sum < max_len`, matching `Word::merge`.
 //!
-//! 3. **Octave-partitioned 64-bit monotone radix queue (`PairIndex`)**:
-//!    Inactive pair keys rest in `octaves[floor(log2(count))]`; the highest non-empty octave
-//!    activates into `radix[64 - clz(cursor ^ count)]` under monotonically non-increasing `cursor`.
-//!    Exact hits in `radix[0]` sort into `ready` to break frequency ties by ascending [`Pair`];
-//!    stale entries demote lazily upon inspection.
+//! 3. **Watermark-gated lazy `BinaryHeap` (`PairIndex`)**:
+//!    Active candidate pairs above `watermark` reside in a standard `BinaryHeap<(u64, Reverse<u64>)>`
+//!    ordered by highest frequency then ascending [`Pair`]; count decrements demote or evict stale
+//!    entries lazily at heap top without eager heap re-indexing.
 //!
 //! 4. **Volume- and combinatorial-bounded upper watermark**:
 //!    `PairIndex` admits pairs at or above an adaptive `watermark` derived from `init_vocab^2` and
@@ -39,6 +38,7 @@ use ahash::{AHashMap, RandomState};
 use compact_str::CompactString;
 use rayon::prelude::*;
 use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 use tk_encode::Result;
@@ -163,25 +163,15 @@ fn span_ok(sum: usize, max_len: usize) -> bool {
 }
 
 #[inline(always)]
-fn advance_run(
-    runs: &[(u32, u64)],
-    idx: &mut usize,
-    unit_start: u32,
-    pos: u32,
-    bound: u32,
-) -> (u64, u32) {
-    if pos >= unit_start {
-        return (1, bound);
+fn advance_run(runs: &[(u32, u64)], idx: &mut usize, pos: u32) -> (u64, u32) {
+    if pos >= runs[*idx + 1].0 {
+        *idx += if pos < runs[*idx + 2].0 {
+            1
+        } else {
+            runs[*idx + 1..].partition_point(|&(s, _)| s <= pos)
+        };
     }
-    let rem = &runs[*idx..];
-    *idx += if rem.get(1).is_none_or(|r| pos < r.0) {
-        0
-    } else if rem.get(2).is_none_or(|r| pos < r.0) {
-        1
-    } else {
-        rem.partition_point(|&(s, _)| s <= pos) - 1
-    };
-    (runs[*idx].1, runs.get(*idx + 1).map_or(unit_start, |r| r.0))
+    (runs[*idx].1, runs[*idx + 1].0)
 }
 
 #[inline(always)]
@@ -281,7 +271,6 @@ pub(super) struct Corpus {
     slots: Vec<u32>,
     cuts: Vec<usize>,
     runs: Vec<(u32, u64)>,
-    unit_start: u32,
     pair_volume: u64,
     max_len: usize,
 }
@@ -293,7 +282,7 @@ impl Corpus {
         start: usize,
         mut visit: impl FnMut(u32, u32, u32, u64) -> Result<()>,
     ) -> Result<()> {
-        let (bound, mut r_idx, mut run_end, mut wt) = ((start + slice.len()) as u32, 0, 0u32, 1u64);
+        let (mut r_idx, mut run_end, mut wt) = (0, 0u32, 0u64);
         let (mut prev, mut prev_p, mut prev_s, mut i) = (SEP, 0usize, 0usize, 1usize);
         while i < slice.len() {
             let v = slice[i];
@@ -306,7 +295,7 @@ impl Corpus {
             if prev != SEP && span_ok(prev_s + s, self.max_len) {
                 let gp = (start + prev_p) as u32;
                 if gp >= run_end {
-                    (wt, run_end) = advance_run(&self.runs, &mut r_idx, self.unit_start, gp, bound);
+                    (wt, run_end) = advance_run(&self.runs, &mut r_idx, gp);
                 }
                 visit(prev, cur, gp, wt)?;
             }
@@ -419,15 +408,13 @@ impl Corpus {
                 .filter(|&x| x < SPAN_TAG as usize)
                 .ok_or(BpeTrainerError::CorpusTooLarge)?;
             pair_volume = pair_volume.saturating_add(((n - 1) as u64).saturating_mul(w.2));
-            if i < heavy && runs.last().map(|r| r.1) != Some(w.2) {
-                runs.push((pos as u32, w.2));
+            let wt = if i < heavy { w.2 } else { 1 };
+            if runs.last().map(|r| r.1) != Some(wt) {
+                runs.push((pos as u32, wt));
             }
             (w.1, pos) = (pos as u32, next);
         }
-        let unit_start = words.get(heavy).map_or(pos as u32, |w| w.1);
-        if runs.is_empty() {
-            runs.push((0, 0));
-        }
+        runs.push((u32::MAX, 0));
 
         let mut slots = vec![0u32; pos];
         slots[0] = SEP;
@@ -485,7 +472,6 @@ impl Corpus {
             slots,
             cuts,
             runs,
-            unit_start,
             pair_volume,
             max_len,
         };
@@ -506,16 +492,6 @@ fn unpack_pair(k: u64) -> Pair {
 #[inline(always)]
 fn shard_of(k: u64) -> usize {
     (k.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58) as usize
-}
-
-#[inline(always)]
-fn oct_of(val: u64) -> usize {
-    (u64::BITS - 1 - val.leading_zeros()) as usize
-}
-
-#[inline(always)]
-fn radix_bucket(cursor: u64, val: u64) -> usize {
-    (u64::BITS - (cursor ^ val).leading_zeros()) as usize
 }
 
 #[inline(always)]
@@ -542,18 +518,14 @@ fn max_pair_bound(init_vocab: u32, slots_len: usize) -> usize {
 struct Shard {
     pairs: AHashMap<u64, (AtomicU64, Positions)>,
     inbox: Vec<FlatDelta>,
-    out: Vec<(u64, u64)>,
+    out: Vec<(u64, Reverse<u64>)>,
 }
 
-/// Sharded inverted pair index coupled with an octave-partitioned 64-bit monotone radix queue.
+/// Sharded inverted pair index coupled with a watermark-gated lazy `BinaryHeap`.
 #[derive(Default)]
 pub(super) struct PairIndex {
     shards: Vec<Shard>,
-    octaves: Vec<Vec<u64>>,
-    radix: Vec<Vec<u64>>,
-    ready: Vec<u64>,
-    scratch: Vec<(u64, u64)>,
-    cursor: u64,
+    heap: BinaryHeap<(u64, Reverse<u64>)>,
     pool: Vec<StripeCollector>,
     init_vocab: u32,
     floor: u64,
@@ -590,8 +562,6 @@ impl PairIndex {
             .collect();
         let mut idx = Self {
             shards: (0..BITS).map(|_| Shard::default()).collect(),
-            octaves: vec![Vec::new(); BITS],
-            radix: vec![Vec::new(); BITS],
             pool,
             init_vocab,
             floor,
@@ -612,27 +582,6 @@ impl PairIndex {
     }
 
     #[inline]
-    fn enqueue(&mut self, key: u64, total: u64) {
-        if total < self.watermark {
-            return;
-        }
-        if self.cursor > 0 && total > self.cursor {
-            let ao = oct_of(self.cursor);
-            self.octaves[ao].append(&mut self.ready);
-            for slot in &mut self.radix[..=ao] {
-                self.octaves[ao].append(slot);
-            }
-            self.cursor = 0;
-        }
-        let oct = oct_of(total);
-        if self.cursor == 0 || oct < oct_of(self.cursor) {
-            self.octaves[oct].push(key);
-        } else {
-            self.radix[radix_bucket(self.cursor, total)].push(key);
-        }
-    }
-
-    #[inline]
     fn pair_count(&self, k: u64) -> u64 {
         self.shards[shard_of(k)]
             .pairs
@@ -640,77 +589,26 @@ impl PairIndex {
             .map_or(0, |v| v.0.load(Relaxed))
     }
 
-    #[inline]
-    fn demote(&mut self, key: u64, cur: u64) {
-        if cur >= self.watermark {
-            self.enqueue(key, cur);
-        } else {
-            self.shards[shard_of(key)].pairs.remove(&key);
-        }
-    }
-
     pub(super) fn peek_certified(&mut self) -> Option<(Pair, u64)> {
-        loop {
-            if self.cursor > 0 {
-                if !self.radix[0].is_empty() {
-                    while let Some(key) = self.radix[0].pop() {
-                        let cur = self.pair_count(key);
-                        if cur == self.cursor {
-                            self.ready.push(key);
-                        } else {
-                            self.demote(key, cur);
-                        }
-                    }
-                    // Sort descending so `.last()` / `.pop()` yields the lexicographically smallest Pair.
-                    self.ready.sort_unstable_by(|a, b| b.cmp(a));
-                    self.ready.dedup();
-                }
-                while let Some(&key) = self.ready.last() {
-                    let cur = self.pair_count(key);
-                    if cur == self.cursor {
-                        return Some((unpack_pair(key), cur));
-                    }
-                    self.ready.pop();
-                    self.demote(key, cur);
-                }
+        while let Some(&(est, Reverse(key))) = self.heap.peek() {
+            let cur = self.pair_count(key);
+            if cur == est {
+                return Some((unpack_pair(key), cur));
             }
-            let (batch, target_oct, floor_c) = if self.cursor > 0
-                && let ao = oct_of(self.cursor)
-                && let Some(b) = (1..=ao).find(|&i| !self.radix[i].is_empty())
-            {
-                let mask = !((1u64 << b) - 1);
-                (std::mem::take(&mut self.radix[b]), ao, self.cursor & mask)
-            } else {
-                self.cursor = 0;
-                let oct = (0..BITS).rev().find(|&o| !self.octaves[o].is_empty())?;
-                (std::mem::take(&mut self.octaves[oct]), oct, 1u64 << oct)
-            };
-            self.scratch.clear();
-            let mut next_cur = 0u64;
-            for key in batch {
-                let cur = self.pair_count(key);
-                if cur < self.watermark {
-                    self.shards[shard_of(key)].pairs.remove(&key);
-                } else if oct_of(cur) != target_oct {
-                    self.octaves[oct_of(cur)].push(key);
-                } else if cur < floor_c {
-                    self.radix[radix_bucket(self.cursor, cur)].push(key);
-                } else {
-                    next_cur = next_cur.max(cur);
-                    self.scratch.push((key, cur));
+            self.heap.pop();
+            if cur >= self.watermark {
+                if cur < est {
+                    self.heap.push((cur, Reverse(key)));
                 }
-            }
-            if !self.scratch.is_empty() {
-                self.cursor = next_cur;
-                for &(key, cur) in &self.scratch {
-                    self.radix[radix_bucket(next_cur, cur)].push(key);
-                }
+            } else if cur > 0 {
+                self.shards[shard_of(key)].pairs.remove(&key);
             }
         }
+        None
     }
 
     pub(super) fn pop_certified(&mut self) -> (Pair, Positions) {
-        let key = self.ready.pop().unwrap();
+        let (_, Reverse(key)) = self.heap.pop().unwrap();
         let (_, mut pos) = self.shards[shard_of(key)].pairs.remove(&key).unwrap();
         if !pos.is_sorted() {
             pos.sort_unstable();
@@ -741,11 +639,7 @@ impl PairIndex {
             for sh in &mut self.shards {
                 sh.pairs.clear();
             }
-            self.ready.clear();
-            for s in self.radix.iter_mut().chain(&mut self.octaves) {
-                s.clear();
-            }
-            self.cursor = 0;
+            self.heap.clear();
             if corpus.slots.len() <= 2 {
                 return Ok(());
             }
@@ -865,7 +759,7 @@ impl PairIndex {
         } else {
             rules[0].1
         };
-        let meta = (&corpus.runs[..], corpus.unit_start, corpus.max_len);
+        let meta = (&corpus.runs[..], corpus.max_len);
         let shards = &self.shards[..];
         let step = |s: &mut [u32], b: usize, col: &mut StripeCollector| {
             col.pos_buf.clear();
@@ -924,29 +818,34 @@ impl PairIndex {
             return Ok(false);
         }
         let wm = self.watermark;
-        let par_commit = active > 1 && total_deltas >= 1024 && mask.count_ones() >= 4;
-        let mut need_refresh = if par_commit {
-            let pool = &self.pool[..active];
+        let pool = &self.pool[..active];
+        let need_refresh = if active > 1 && total_deltas >= 1024 && mask.count_ones() >= 4 {
             self.shards
                 .par_iter_mut()
                 .with_max_len(1)
                 .map(|sh| sh.commit(wm, collided, pool))
                 .try_reduce(|| false, |a, b| Ok(a || b))?
         } else {
-            false
+            let (mut m, mut r) = (mask, false);
+            while m != 0 {
+                let s = m.trailing_zeros() as usize;
+                m &= m - 1;
+                r |= self.shards[s].commit(wm, collided, pool)?;
+            }
+            r
         };
-        while mask != 0 {
-            let s = mask.trailing_zeros() as usize;
-            mask &= mask - 1;
-            if !par_commit {
-                need_refresh |= self.shards[s].commit(wm, collided, &self.pool[..active])?;
+        if self.heap.is_empty() {
+            let mut buf = Vec::with_capacity(self.shards.iter().map(|s| s.out.len()).sum());
+            for sh in &mut self.shards {
+                buf.append(&mut sh.out);
             }
-            let mut out = std::mem::take(&mut self.shards[s].out);
-            for &(k, t) in &out {
-                self.enqueue(k, t);
+            self.heap = BinaryHeap::from(buf);
+        } else {
+            while mask != 0 {
+                let s = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                self.heap.extend(self.shards[s].out.drain(..));
             }
-            out.clear();
-            self.shards[s].out = out;
         }
         for part in &mut self.pool[..active] {
             part.pos_buf.clear();
@@ -1033,13 +932,12 @@ impl StripeCollector {
         &mut self,
         tok: &mut [u32],
         base: usize,
-        (runs, unit_start, max_len): (&[(u32, u64)], u32, usize),
+        (runs, max_len): (&[(u32, u64)], usize),
         shards: &[Shard],
         ((a, b), id, min_born, min_new_id): (Pair, u32, u64, u32),
         occ: &[u32],
     ) {
-        let (bound, mut min_pos, mut r_idx, mut run_end, mut wt) =
-            ((base + tok.len()) as u32, 0usize, 0, 0u32, 1u64);
+        let (mut min_pos, mut r_idx, mut run_end, mut wt) = (0usize, 0, 0u32, 0u64);
         for &gp in occ {
             let p = gp as usize - base;
             if p < min_pos || (tok[p] & !MULTI_TAG) != a {
@@ -1058,7 +956,7 @@ impl StripeCollector {
             }
             min_pos = after;
             if gp >= run_end {
-                (wt, run_end) = advance_run(runs, &mut r_idx, unit_start, gp, bound);
+                (wt, run_end) = advance_run(runs, &mut r_idx, gp);
             }
             let vl = tok[p - 1];
             if vl != SEP {
@@ -1156,7 +1054,7 @@ impl Shard {
                         extend_pos(old_pos, &self.inbox[start..i]);
                     }
                     if total > prev {
-                        self.out.push((key, total));
+                        self.out.push((total, Reverse(key)));
                     }
                 }
             } else {
@@ -1173,7 +1071,7 @@ impl Shard {
                     let mut pos = Vec::with_capacity(add_len);
                     extend_pos(&mut pos, &self.inbox[start..i]);
                     self.pairs.insert(key, (AtomicU64::new(total), pos));
-                    self.out.push((key, total));
+                    self.out.push((total, Reverse(key)));
                 }
             }
         }
