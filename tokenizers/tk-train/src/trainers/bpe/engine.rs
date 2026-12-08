@@ -17,8 +17,9 @@
 //!    eager position deletion.
 //!
 //! 2. **`max_token_length` compatibility**:
-//!    Initial 1+1 character pairs (`span_sum == 2`) are always counted (`<= 2 || < max_len`),
-//!    whereas merged pairs require `span_sum < max_len`, matching `Word::merge`.
+//!    When `max_token_length >= 2`, initial 1+1 character pairs (`span_sum == 2`) are admitted
+//!    (`<= 2 || < max_len`), whereas merged pairs require `span_sum < max_len` (matching
+//!    `Word::merge`), and `max_token_length < 2` blocks all merges.
 //!
 //! 3. **Watermark-gated lazy `BinaryHeap` (`PairIndex`)**:
 //!    Active candidate pairs above `watermark` reside in a standard `BinaryHeap<(u64, Reverse<u64>)>`
@@ -93,7 +94,7 @@ where
         std::array::from_fn(|_| Mutex::new(CountMap::with_hasher(hasher.clone())));
     let flush = |local: &mut CountMap, out: &mut [Vec<(CompactString, u64)>; BITS]| {
         for (w, c) in local.drain() {
-            out[(hasher.hash_one(w.as_str()) as usize) & (BITS - 1)].push((w, c));
+            out[((hasher.hash_one(w.as_str()) >> 17) as usize) & (BITS - 1)].push((w, c));
         }
         for (sh, b) in shards.iter().zip(out).filter(|(_, b)| !b.is_empty()) {
             let mut m = sh.lock().unwrap();
@@ -110,9 +111,17 @@ where
         )
     };
     std::iter::from_fn(|| {
-        let take = if warm > 0 { 1 } else { 1024 };
+        let cap = if warm > 0 { 1 } else { 1024 };
         warm = warm.saturating_sub(1);
-        let batch: Vec<_> = iter.by_ref().take(take).collect();
+        let mut batch = Vec::with_capacity(iter.size_hint().1.unwrap_or(cap).min(cap));
+        let mut bytes = 0usize;
+        for s in iter.by_ref() {
+            bytes = bytes.saturating_add(s.as_ref().len());
+            batch.push(s);
+            if batch.len() >= cap || bytes >= (1 << 20) {
+                break;
+            }
+        }
         (!batch.is_empty()).then_some(batch)
     })
     .par_bridge()
@@ -159,7 +168,7 @@ fn span_at(tok: &[u32], i: usize) -> usize {
 
 #[inline(always)]
 fn span_ok(sum: usize, max_len: usize) -> bool {
-    sum <= 2 || sum < max_len
+    max_len >= 2 && (sum <= 2 || sum < max_len)
 }
 
 #[inline(always)]
@@ -239,8 +248,9 @@ fn intern_initial_vocab(
     let shift = if has_affix { 2 } else { 0 };
     let decorated = [false, !pre.is_empty(), !suf.is_empty(), has_affix];
     let affixes = [("", ""), (pre, ""), ("", suf), (pre, suf)];
-    let mut w2id = AHashMap::with_capacity(trainer.vocab_size);
-    let mut id2w = Vec::with_capacity(trainer.vocab_size);
+    let floor_cap = (chars.len() << shift).saturating_add(trainer.special_tokens.len());
+    let cap = trainer.vocab_size.min(floor_cap.saturating_add(65_536));
+    let (mut w2id, mut id2w) = (AHashMap::with_capacity(cap), Vec::with_capacity(cap));
     for t in &trainer.special_tokens {
         intern_token(&t.content, &mut w2id, &mut id2w)?;
     }
@@ -403,8 +413,9 @@ impl Corpus {
         let (mut runs, mut pos, mut pair_volume) = (Vec::<(u32, u64)>::new(), 1usize, 0u64);
         for (i, w) in words.iter_mut().enumerate() {
             let n = w.1 as usize;
-            let next = pos
-                .checked_add(n + 1)
+            let next = n
+                .checked_add(1)
+                .and_then(|step| pos.checked_add(step))
                 .filter(|&x| x < SPAN_TAG as usize)
                 .ok_or(BpeTrainerError::CorpusTooLarge)?;
             pair_volume = pair_volume.saturating_add(((n - 1) as u64).saturating_mul(w.2));
@@ -456,7 +467,8 @@ impl Corpus {
         };
         let mut cuts = vec![0];
         for k in 1..target {
-            let mut x = (pos * k / target).max(*cuts.last().unwrap() + 1);
+            let mut x =
+                ((pos as u64 * k as u64 / target as u64) as usize).max(*cuts.last().unwrap() + 1);
             while x < pos && slots[x] != SEP {
                 x += 1;
             }
@@ -545,9 +557,9 @@ impl PairIndex {
         let floor = min_frequency.max(1);
         let max_pairs = max_pair_bound(init_vocab, corpus.slots.len());
         let comb_wm = if max_pairs <= budget.saturating_mul(16) {
-            floor
+            0
         } else {
-            ((max_pairs / budget.max(1).saturating_mul(8)) as u64).clamp(floor, BITS as u64)
+            ((max_pairs / budget.max(1).saturating_mul(8)) as u64).min(BITS as u64)
         };
         let vol_wm = if budget == 0 {
             floor
@@ -600,7 +612,7 @@ impl PairIndex {
                 if cur < est {
                     self.heap.push((cur, Reverse(key)));
                 }
-            } else if cur > 0 {
+            } else {
                 self.shards[shard_of(key)].pairs.remove(&key);
             }
         }
@@ -648,7 +660,7 @@ impl PairIndex {
         let n = cuts.len() - 1;
         let max_pairs = max_pair_bound(self.init_vocab, corpus.slots.len());
         let cm_len = if only.is_none() && wm_u8 >= 2 && max_pairs > 65_536 {
-            (max_pairs * 2).next_power_of_two().min(1 << 23)
+            (max_pairs.min(1 << 22) * 2).next_power_of_two()
         } else {
             0
         };
@@ -726,7 +738,8 @@ impl PairIndex {
                     && total_words > 0
                     && let Some(p) = progress
                 {
-                    p.inc(((total_words * (si + 1)) / n - (total_words * si) / n) as u64);
+                    let (tw, si, n) = (total_words as u64, si as u64, n as u64);
+                    p.inc((tw * (si + 1)) / n - (tw * si) / n);
                 }
                 Ok(())
             })?;
@@ -754,11 +767,12 @@ impl PairIndex {
         } else {
             self.watermark
         };
-        let min_new_id = if rules.len() == 1 {
+        let min_new_id = if collided.is_some() || rules.len() <= 1 {
             u32::MAX
         } else {
-            rules[0].1
+            rules.iter().map(|r| r.1).min().unwrap()
         };
+        debug_assert!(rules.iter().all(|r| (r.1 as usize) < vocab_len));
         let meta = (&corpus.runs[..], corpus.max_len);
         let shards = &self.shards[..];
         let step = |s: &mut [u32], b: usize, col: &mut StripeCollector| {
@@ -967,14 +981,15 @@ impl StripeCollector {
                 };
                 let l = if ls == 1 { vl } else { tok[p - ls] & ID_MASK };
                 if span_ok(ls + sa, max_len) {
-                    self.record(0, l, wt, (ls + sid < max_len).then_some(gp - ls as u32));
+                    let born = span_ok(ls + sid, max_len).then_some(gp - ls as u32);
+                    self.record(0, l, wt, born);
                 }
             }
             let vr = tok.get(after).copied().unwrap_or(SEP);
             if vr != SEP {
                 let (r, rs) = (vr & ID_MASK, span_at(tok, after));
                 if span_ok(sb + rs, max_len) {
-                    self.record(1, r, wt, (sid + rs < max_len).then_some(gp));
+                    self.record(1, r, wt, span_ok(sid + rs, max_len).then_some(gp));
                 }
             }
             let sid_tag = (sid as u32) | SPAN_TAG;

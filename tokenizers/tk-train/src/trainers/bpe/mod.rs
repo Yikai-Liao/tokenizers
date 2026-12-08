@@ -1,5 +1,3 @@
-#![allow(clippy::map_entry)]
-
 mod engine;
 #[cfg(feature = "parity-aware-bpe")]
 pub mod parity_trainer;
@@ -31,8 +29,8 @@ pub enum BpeTrainerError {
     /// The tokenized corpus exceeded the 31-bit symbol position space (`2^31 - 1` symbols).
     #[error("BPE tokenized corpus exceeds 2^31 - 1 symbols")]
     CorpusTooLarge,
-    /// Aggregate pair frequency exceeded `i64::MAX`.
-    #[error("BPE pair frequency exceeds i64::MAX")]
+    /// Aggregate pair frequency exceeded `2^63 - 1`.
+    #[error("BPE pair frequency exceeds 2^63 - 1")]
     PairCountOverflow,
 }
 
@@ -820,7 +818,7 @@ mod tests {
             for (syms, wt) in &words {
                 for w in syms.windows(2) {
                     let span_sum = w[0].1 + w[1].1;
-                    if span_sum <= 2 || span_sum < max_len {
+                    if max_len >= 2 && (span_sum <= 2 || span_sum < max_len) {
                         *counts.entry((w[0].0, w[1].0)).or_default() += *wt;
                     }
                 }
@@ -844,6 +842,7 @@ mod tests {
                     if i + 1 < syms.len()
                         && syms[i].0 == pair.0
                         && syms[i + 1].0 == pair.1
+                        && max_len >= 2
                         && (syms[i].1 + syms[i + 1].1 <= 2 || syms[i].1 + syms[i + 1].1 < max_len)
                     {
                         next.push((id, syms[i].1 + syms[i + 1].1));
@@ -857,6 +856,89 @@ mod tests {
             }
         }
         tr.finish_parts(id2w, merges)
+    }
+
+    #[test]
+    fn high_min_frequency_unbounded_vocab_max_len_1_and_large_doc_feed() {
+        // 1. min_frequency > 64 under combinatorial watermark (`max_pairs > budget * 16`)
+        let mut counts: AHashMap<CompactString, u64> = ('!'..='z')
+            .enumerate()
+            .map(|(i, c)| {
+                (
+                    CompactString::from(format!("{c}{}", (b'!' + (i as u8 % 80)) as char)),
+                    3,
+                )
+            })
+            .collect();
+        counts.insert("ab".into(), 120);
+        counts.insert("zero_weight_ghost".into(), 0);
+        let hi_freq = BpeTrainer::builder()
+            .show_progress(false)
+            .min_frequency(100)
+            .vocab_size(95)
+            .build();
+        let (_, merges, _) = hi_freq.do_train(&counts).unwrap();
+        assert_eq!(merges, vec![("a".to_owned(), "b".to_owned())]);
+
+        // 2. vocab_size = usize::MAX ("merge until min_frequency exhausted") without capacity panic
+        let unbounded = BpeTrainer::builder()
+            .show_progress(false)
+            .min_frequency(100)
+            .vocab_size(usize::MAX)
+            .build();
+        let (_, merges_inf, _) = unbounded.do_train(&counts).unwrap();
+        assert_eq!(merges_inf, vec![("a".to_owned(), "b".to_owned())]);
+
+        // 3. max_token_length = Some(1) and Some(0) never emit 2-char merges
+        for cap in [0usize, 1] {
+            let t1 = BpeTrainer::builder()
+                .show_progress(false)
+                .min_frequency(1)
+                .vocab_size(32)
+                .max_token_length(Some(cap))
+                .build();
+            let (v1, m1, _) = t1.train_slice(&[("abcd", 10), ("abab", 10)], None).unwrap();
+            assert!(m1.is_empty());
+            assert!(v1.keys().all(|tok| tok.chars().count() <= 1));
+        }
+
+        // 4. limit_alphabet dropping leading char preserves upstream `with_first_and_last` role
+        let lim_affix = BpeTrainer::builder()
+            .show_progress(false)
+            .min_frequency(1)
+            .vocab_size(10)
+            .limit_alphabet(2)
+            .continuing_subword_prefix("##".into())
+            .build();
+        let entries = [("ab", 10u64), ("#ab", 1)];
+        let (v_lim, m_lim, _) = lim_affix.train_slice(&entries, None).unwrap();
+        assert_eq!((v_lim.clone(), m_lim), {
+            let o = strict_bpe_oracle(&lim_affix, &entries);
+            (o.0, o.1)
+        });
+        assert!(v_lim.contains_key("##a"));
+
+        // 5. Large (> 256 KiB) documents in `feed` parallelize deterministically and overwrite on reuse
+        let big_doc = "alpha beta gamma delta ".repeat(16_000);
+        let docs = [big_doc.clone(), big_doc];
+        let split = |s: &str| Ok(s.split_whitespace().map(str::to_owned).collect());
+        let run_feed = |threads| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap()
+                .install(|| {
+                    let mut tr = BpeTrainer::new(2, 64);
+                    tr.show_progress = false;
+                    tr.feed(["stale_only stale_only"].iter(), split).unwrap();
+                    tr.feed(docs.iter(), split).unwrap();
+                    tr.train_vocab().unwrap()
+                })
+        };
+        let (v_1t, m_1t, _) = run_feed(1);
+        let (v_4t, m_4t, _) = run_feed(4);
+        assert_eq!((v_1t.clone(), m_1t), (v_4t, m_4t));
+        assert!(!v_1t.contains_key("s"));
     }
 
     #[test]
@@ -906,7 +988,7 @@ mod tests {
                 b = b.initial_alphabet(['d', '🙂', 'z'].into_iter().collect());
             }
             if seed % 5 == 0 {
-                b = b.max_token_length(Some(((seed % 5) + 1) as usize));
+                b = b.max_token_length(Some((((seed / 5) % 5) + 1) as usize));
             }
             if seed % 6 == 0 {
                 b = b.special_tokens(vec![
