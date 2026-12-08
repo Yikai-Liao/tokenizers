@@ -7,12 +7,13 @@ mod word;
 pub use parity_trainer::{ParityBpeTrainer, ParityBpeTrainerBuilder, ParityVariant};
 
 use crate::Trainer;
-use ahash::{AHashMap, AHashSet};
+use ahash::{AHashMap, AHashSet, RandomState};
 use compact_str::CompactString;
 use dary_heap::OctonaryHeap;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::HashSet;
+use std::sync::Mutex;
 use tk_encode::vocab::bucket_added_vocabulary::AddedToken;
 // The `Word` machinery a trainer merges into is training-only, so it lives here rather than in the
 // inference crate. `BPE` is the only BPE left; a trainer reaches it through
@@ -699,35 +700,104 @@ impl Trainer for BpeTrainer {
         S: AsRef<str> + Send,
         F: Fn(&str) -> Result<Vec<String>> + Sync,
     {
-        let words: Result<AHashMap<CompactString, u64>> = iterator
-            .par_bridge()
-            .map(|sequence| {
-                let words = process(sequence.as_ref())?;
-                let mut map = AHashMap::new();
-                for word in words {
-                    *map.entry(CompactString::from(word)).or_default() += 1;
-                }
-                Ok(map)
-            })
-            .reduce(
-                || Ok(AHashMap::new()),
-                |acc, ws| {
-                    let mut acc = acc?;
-                    for (k, v) in ws? {
-                        *acc.entry(k).or_default() += v;
-                    }
-                    Ok(acc)
-                },
-            );
-
-        self.words = words?;
+        self.words = count_feed(iterator, &process)?;
         Ok(())
     }
+}
+
+fn count_feed<I, S, F>(iterator: I, process: &F) -> Result<AHashMap<CompactString, u64>>
+where
+    I: Iterator<Item = S> + Send,
+    S: AsRef<str> + Send,
+    F: Fn(&str) -> Result<Vec<String>> + Sync,
+{
+    const SHARDS: usize = u64::BITS as usize;
+    type CountMap = AHashMap<CompactString, u64>;
+    let add = |m: &mut CountMap, w: String| match m.get_mut(w.as_str()) {
+        Some(c) => {
+            *c += 1;
+            false
+        }
+        None => m.insert(CompactString::new(&w), 1).is_none(),
+    };
+    let workers = rayon::current_num_threads();
+    if workers <= 1 {
+        let mut m = CountMap::new();
+        for seq in iterator {
+            for w in process(seq.as_ref())? {
+                add(&mut m, w);
+            }
+        }
+        return Ok(m);
+    }
+    let hasher = RandomState::new();
+    let shards: [Mutex<CountMap>; SHARDS] =
+        std::array::from_fn(|_| Mutex::new(CountMap::with_hasher(hasher.clone())));
+    let flush = |local: &mut CountMap, out: &mut [Vec<(CompactString, u64)>; SHARDS]| {
+        for (w, c) in local.drain() {
+            // Bits 17..22 stay above per-shard bucket masks (`<= 2^17`) while keeping each
+            // shard's final `out.extend` merge localized to a contiguous L2-sized slice.
+            out[((hasher.hash_one(w.as_str()) >> 17) as usize) & (SHARDS - 1)].push((w, c));
+        }
+        for (sh, b) in shards.iter().zip(out).filter(|(_, b)| !b.is_empty()) {
+            let mut m = sh.lock().unwrap();
+            for (w, c) in b.drain(..) {
+                *m.entry(w).or_default() += c;
+            }
+        }
+    };
+    let (mut iter, mut warm) = (iterator.fuse(), workers);
+    let init = || {
+        (
+            CountMap::with_hasher(hasher.clone()),
+            [const { Vec::new() }; SHARDS],
+        )
+    };
+    std::iter::from_fn(|| {
+        let cap = if warm > 0 { 1 } else { 1024 };
+        warm = warm.saturating_sub(1);
+        let mut batch = Vec::with_capacity(iter.size_hint().1.unwrap_or(cap).min(cap));
+        let mut bytes = 0usize;
+        for s in iter.by_ref() {
+            bytes = bytes.saturating_add(s.as_ref().len());
+            batch.push(s);
+            if batch.len() >= cap || bytes >= (1 << 20) {
+                break;
+            }
+        }
+        (!batch.is_empty()).then_some(batch)
+    })
+    .par_bridge()
+    .try_fold(init, |(mut local, mut out), batch| -> Result<_> {
+        for seq in batch {
+            for w in process(seq.as_ref())? {
+                if add(&mut local, w) && local.len() >= 32_768 {
+                    flush(&mut local, &mut out);
+                }
+            }
+        }
+        Ok((local, out))
+    })
+    .try_for_each(|res| -> Result<()> {
+        let (mut local, mut out) = res?;
+        if !local.is_empty() {
+            flush(&mut local, &mut out);
+        }
+        Ok(())
+    })?;
+    let mut maps = shards.map(|m| m.into_inner().unwrap());
+    let mut out = std::mem::take(&mut maps[0]);
+    out.reserve(maps[1..].iter().map(|m| m.len()).sum());
+    for m in &mut maps[1..] {
+        out.extend(std::mem::take(m));
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{BpeTrainer, Merges};
+    use crate::Trainer;
     use ahash::AHashMap;
     use compact_str::CompactString;
 
@@ -906,5 +976,46 @@ mod tests {
         .map(|(k, v)| (k.to_string(), v))
         .collect();
         assert_eq!(trained_vocab, expected_vocab)
+    }
+
+    #[test]
+    fn parallel_feed_matches_serial_and_preserves_state_on_error() {
+        let mut lines: Vec<String> = (0..40_000)
+            .map(|i| format!("tok_{} word_{i} common repeat_{}", i % 97, i % 7))
+            .collect();
+        lines.push("alpha beta gamma delta ".repeat(50_000));
+        let split = |s: &str| Ok(s.split_whitespace().map(str::to_owned).collect());
+        let run = |n| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(n)
+                .build()
+                .unwrap()
+                .install(|| {
+                    let mut t = BpeTrainer::new(2, 128);
+                    t.show_progress = false;
+                    t.feed(["stale_only stale_only"].iter(), split).unwrap();
+                    t.feed(lines.iter(), split).unwrap();
+                    t
+                })
+        };
+        let (serial, mut parallel) = (run(1), run(4));
+        assert_eq!(serial, parallel);
+        let before = parallel.clone();
+        assert!(
+            parallel
+                .feed(["ok", "err"].iter(), |s| {
+                    if s == "err" {
+                        Err("boom".into())
+                    } else {
+                        Ok(vec![s.to_owned()])
+                    }
+                })
+                .is_err()
+        );
+        assert_eq!(parallel, before);
+        assert_eq!(
+            serial.train_vocab().unwrap(),
+            parallel.train_vocab().unwrap()
+        );
     }
 }
