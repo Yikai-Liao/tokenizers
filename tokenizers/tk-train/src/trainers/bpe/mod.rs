@@ -1,11 +1,8 @@
 #![allow(clippy::map_entry)]
 
-mod corpus;
-mod feed;
-mod index;
+mod engine;
 #[cfg(feature = "parity-aware-bpe")]
 pub mod parity_trainer;
-mod positions;
 #[cfg(feature = "parity-aware-bpe")]
 mod word;
 #[cfg(feature = "parity-aware-bpe")]
@@ -40,7 +37,7 @@ impl Default for BpeTrainerBuilder {
             continuing_subword_prefix: None,
             end_of_word_suffix: None,
             max_token_length: None,
-            words: feed::WordCounts::default(),
+            words: AHashMap::new(),
         })
     }
 }
@@ -102,7 +99,7 @@ pub struct BpeTrainer {
     pub continuing_subword_prefix: Option<String>,
     pub end_of_word_suffix: Option<String>,
     pub max_token_length: Option<usize>,
-    words: feed::WordCounts,
+    words: AHashMap<CompactString, u64>,
 }
 
 impl Default for BpeTrainer {
@@ -119,7 +116,10 @@ pub(super) fn intern_token(
     if let Some(&id) = w2id.get(s) {
         return Ok((id, true));
     }
-    let id = u32::try_from(id2w.len()).map_err(|_| "BPE vocabulary exceeds u32")?;
+    let id = u32::try_from(id2w.len())
+        .ok()
+        .filter(|&x| x < engine::SEP)
+        .ok_or("BPE vocabulary exceeds 2^30")?;
     let cs = CompactString::from(s);
     id2w.push(cs.clone());
     w2id.insert(cs, id);
@@ -158,7 +158,7 @@ impl BpeTrainer {
         }
     }
 
-    fn finalize_progress(&self, p: &Option<ProgressBar>, final_len: usize, stage: &str) {
+    pub(super) fn finalize_progress(&self, p: &Option<ProgressBar>, final_len: usize, stage: &str) {
         if let Some(p) = p {
             p.set_length(final_len as u64);
             p.finish();
@@ -167,7 +167,12 @@ impl BpeTrainer {
         self.emit_json_progress(stage, final_len, final_len);
     }
 
-    fn update_progress(&self, p: &Option<ProgressBar>, len: usize, message: &'static str) {
+    pub(super) fn update_progress(
+        &self,
+        p: &Option<ProgressBar>,
+        len: usize,
+        message: &'static str,
+    ) {
         if let Some(p) = p {
             p.set_message(message);
             p.set_length(len as u64);
@@ -204,14 +209,7 @@ impl BpeTrainer {
     }
 
     pub fn train_vocab(&self) -> Result<(Vocab, Merges, Vec<AddedToken>)> {
-        self.train_slice(&self.words.0, None)
-    }
-
-    pub fn do_train_entries(
-        &self,
-        entries: Vec<(CompactString, u64)>,
-    ) -> Result<(Vocab, Merges, Vec<AddedToken>)> {
-        self.train_slice(&entries, None)
+        self.do_train(&self.words)
     }
 
     pub fn do_train(
@@ -228,52 +226,57 @@ impl BpeTrainer {
         init_wm: Option<u64>,
     ) -> Result<(Vocab, Merges, Vec<AddedToken>)> {
         let progress = self.setup_progress();
-        let (mut w2id, mut id2w, mut corpus) = corpus::Corpus::build(self, entries, &progress)?;
+        let (mut w2id, mut id2w, mut corpus) = engine::Corpus::build(self, entries, &progress)?;
 
         self.update_progress(&progress, entries.len(), "Count pairs");
-        let mut index = index::PairIndex::build(&corpus, self.min_frequency, init_wm)?;
+        let mut index = engine::PairIndex::build(&corpus, self.min_frequency, init_wm)?;
         self.finalize_progress(&progress, entries.len(), "Count pairs");
 
         self.update_progress(&progress, self.vocab_size, "Compute merges");
         let (mut merges, mut batch, mut seen_reuse) = (
             Vec::new(),
-            Vec::<(Pair, u32, positions::Positions)>::new(),
+            Vec::<(Pair, u32, engine::Positions)>::new(),
             AHashSet::<Pair>::new(),
         );
+        let (mut seen_l, mut seen_r, mut gen_id) = (Vec::new(), Vec::new(), 0u32);
         while w2id.len() < self.vocab_size {
             batch.clear();
-            let cap = 256.min(self.vocab_size - w2id.len());
+            gen_id = gen_id.wrapping_add(1);
+            if gen_id == 0 {
+                seen_l.fill(0);
+                seen_r.fill(0);
+                gen_id = 1;
+            }
+            seen_l.resize(id2w.len(), 0);
+            seen_r.resize(id2w.len(), 0);
             let mut lowered = false;
-            while batch.len() < cap {
+            while w2id.len() < self.vocab_size {
                 let Some((pair, _)) = index.peek_certified() else {
                     break;
                 };
                 if !batch.is_empty()
                     && (pair.0 == pair.1
-                        || batch
-                            .iter()
-                            .any(|&(p, _, _)| pair.0 == p.1 || pair.1 == p.0))
+                        || seen_r[pair.0 as usize] == gen_id
+                        || seen_l[pair.1 as usize] == gen_id)
                 {
                     break;
                 }
                 let tok = self.format_merge_token(pair, &id2w);
-                let existed = w2id.get(tok.as_str()).copied();
-                if !batch.is_empty() && existed.is_some() {
+                let pre_existed = w2id.contains_key(tok.as_str());
+                if !batch.is_empty() && pre_existed {
                     break;
                 }
-                if existed.is_some_and(|id| corpus.is_active(id)) {
-                    if index.lower_to_one(&corpus)? {
-                        lowered = true;
-                        break;
-                    }
-                    if seen_reuse.is_empty() {
-                        seen_reuse.extend(merges.iter().map(|&(p, _)| p));
-                    }
-                    corpus.ensure_occ_spans();
+                if pre_existed && index.lower_to_one(&corpus)? {
+                    lowered = true;
+                    break;
                 }
                 let (id, existed) = intern_token(&tok, &mut w2id, &mut id2w)?;
                 let (_, pos) = index.pop_certified();
-                corpus.activate(pair, id);
+                seen_l[pair.0 as usize] = gen_id;
+                seen_r[pair.1 as usize] = gen_id;
+                if existed && seen_reuse.is_empty() {
+                    seen_reuse.extend(merges.iter().map(|&(p, _)| p));
+                }
                 if seen_reuse.is_empty() || seen_reuse.insert(pair) {
                     merges.push((pair, id));
                 }
@@ -291,7 +294,7 @@ impl BpeTrainer {
                 }
                 break;
             }
-            index.apply_rules(&mut corpus, &batch)?;
+            index.apply_rules(&mut corpus, id2w.len(), &batch)?;
             if let Some(p) = &progress {
                 p.inc(batch.len() as u64);
             }
@@ -327,7 +330,7 @@ impl Trainer for BpeTrainer {
         S: AsRef<str> + Send,
         F: Fn(&str) -> Result<Vec<String>> + Sync,
     {
-        self.words = feed::count(iterator, &process)?;
+        self.words = engine::count_feed(iterator, &process)?;
         Ok(())
     }
 }
@@ -493,6 +496,45 @@ mod tests {
         assert_eq!(trained_vocab, expected_vocab);
     }
 
+    #[test]
+    fn parallel_feed_matches_serial_and_preserves_state_on_error() {
+        let lines: Vec<String> = (0..40_000)
+            .map(|i| format!("tok_{} word_{i} common repeat_{}", i % 97, i % 7))
+            .collect();
+        let split = |s: &str| Ok(s.split_whitespace().map(str::to_owned).collect());
+        let run = |n| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(n)
+                .build()
+                .unwrap()
+                .install(|| {
+                    let mut t = BpeTrainer::new(2, 128);
+                    t.show_progress = false;
+                    t.feed(lines.iter(), split).unwrap();
+                    t
+                })
+        };
+        let (serial, mut parallel) = (run(1), run(4));
+        assert_eq!(serial, parallel);
+        let before = parallel.clone();
+        assert!(
+            parallel
+                .feed(["ok", "err"].iter(), |s| {
+                    if s == "err" {
+                        Err("boom".into())
+                    } else {
+                        Ok(vec![s.to_owned()])
+                    }
+                })
+                .is_err()
+        );
+        assert_eq!(parallel, before);
+        assert_eq!(
+            serial.train_vocab().unwrap(),
+            parallel.train_vocab().unwrap()
+        );
+    }
+
     // Textbook First-Principles Strict BPE Reference Oracle (Sennrich et al. 2016 all-occurrences)
     fn strict_bpe_oracle<S: AsRef<str>>(
         tr: &BpeTrainer,
@@ -637,12 +679,8 @@ mod tests {
             .show_progress(false)
             .continuing_subword_prefix("##".into())
             .build();
-        let r1 = tr_perm
-            .do_train_entries(vec![("ab".into(), 5), ("ac".into(), 5)])
-            .unwrap();
-        let r2 = tr_perm
-            .do_train_entries(vec![("ac".into(), 5), ("ab".into(), 5)])
-            .unwrap();
+        let r1 = tr_perm.train_slice(&[("ab", 5), ("ac", 5)], None).unwrap();
+        let r2 = tr_perm.train_slice(&[("ac", 5), ("ab", 5)], None).unwrap();
         assert_eq!(r1, r2, "Strict BPE must be 100% permutation-invariant!");
 
         // 2. 500-seed adversarial fuzzing across ##, ###, </w>, self-overlapping 'a', limit_alphabet, max_token_length, watermarks, 1t vs 4t
@@ -732,7 +770,7 @@ mod tests {
                 .unwrap_or_else(|e| panic!("BPE::from_config failed on seed {seed}: {e}"));
         }
 
-        // 3. Benchmark CODE_WITH_### and ZH_CJK under Strict First-Principles BPE!
+        // 3. Benchmark CODE_WITH_### under Strict First-Principles BPE!
         let mut stems_map: AHashMap<CompactString, u64> = AHashMap::new();
         let stems = [
             "function",
@@ -819,7 +857,7 @@ mod tests {
             tr.continuing_subword_prefix = pre.map(str::to_owned);
             tr.end_of_word_suffix = suf.map(str::to_owned);
             let t0 = Instant::now();
-            let (_, _, mut c) = corpus::Corpus::build(&tr, &code_entries, &None).unwrap();
+            let (_, _, mut c) = engine::Corpus::build(&tr, &code_entries, &None).unwrap();
             let tc = t0.elapsed().as_secs_f64() * 1000.0;
             let t1 = Instant::now();
             let (v, m, _) = tr.train_slice(&code_entries, None).unwrap();
