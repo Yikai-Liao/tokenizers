@@ -26,11 +26,11 @@
 //!    Exact hits in `radix[0]` sort into `ready` to break frequency ties by ascending [`Pair`];
 //!    stale entries demote lazily upon inspection.
 //!
-//! 4. **Combinatorial `Count-Min` upper-bound watermark**:
-//!    Two-hash `AtomicU8` saturating counters over-approximate pair counts (`zero` false negatives
-//!    for `count >= watermark`). If a merged token string collides with a pre-existing token ID
-//!    (`collided = Some(cid)`) and crosses `watermark > 1`, `scan_corpus(..., Some(cid), ...)`
-//!    backfills any previously filtered positions of `cid`.
+//! 4. **Volume- and combinatorial-bounded upper watermark**:
+//!    `PairIndex` admits pairs at or above an adaptive `watermark` derived from `init_vocab^2` and
+//!    corpus pair volume (with two-hash `AtomicU8` Count-Min prefiltering on large alphabets, zero
+//!    false negatives for `count >= watermark`), stepping `watermark >>= 3` down to `min_frequency`
+//!    whenever needed and backfilling rare string-collision token IDs on demand.
 #![forbid(unsafe_code)]
 
 use super::{BpeTrainer, BpeTrainerError, intern_token};
@@ -62,7 +62,8 @@ const INIT_ALPHA_BIT: u8 = 0x80;
 
 pub(super) type Positions = Vec<u32>;
 type CountMap = AHashMap<CompactString, u64>;
-type Delta = (u64, i64, Positions);
+type CharLookup = (PageMap<u32>, usize);
+type FlatDelta = (u64, i64, u32, u32, u16);
 
 pub(super) fn count_feed<I, S, F>(iterator: I, process: &F) -> Result<CountMap>
 where
@@ -94,11 +95,7 @@ where
         for (w, c) in local.drain() {
             out[(hasher.hash_one(w.as_str()) as usize) & (BITS - 1)].push((w, c));
         }
-        for (sh, b) in shards
-            .iter()
-            .zip(out.iter_mut())
-            .filter(|(_, b)| !b.is_empty())
-        {
+        for (sh, b) in shards.iter().zip(out).filter(|(_, b)| !b.is_empty()) {
             let mut m = sh.lock().unwrap();
             for (w, c) in b.drain(..) {
                 *m.entry(w).or_default() += c;
@@ -106,35 +103,29 @@ where
         }
     };
     let (mut iter, mut warm) = (iterator.fuse(), workers);
+    let init = || {
+        (
+            CountMap::with_hasher(hasher.clone()),
+            [const { Vec::new() }; BITS],
+        )
+    };
     std::iter::from_fn(|| {
-        let take = if warm > 0 {
-            warm -= 1;
-            1
-        } else {
-            1024
-        };
+        let take = if warm > 0 { 1 } else { 1024 };
+        warm = warm.saturating_sub(1);
         let batch: Vec<_> = iter.by_ref().take(take).collect();
         (!batch.is_empty()).then_some(batch)
     })
     .par_bridge()
-    .try_fold(
-        || {
-            (
-                CountMap::with_hasher(hasher.clone()),
-                std::array::from_fn(|_| Vec::new()),
-            )
-        },
-        |(mut local, mut out), batch| -> Result<_> {
-            for seq in batch {
-                for w in process(seq.as_ref())? {
-                    if add(&mut local, w) && local.len() >= 32_768 {
-                        flush(&mut local, &mut out);
-                    }
+    .try_fold(init, |(mut local, mut out), batch| -> Result<_> {
+        for seq in batch {
+            for w in process(seq.as_ref())? {
+                if add(&mut local, w) && local.len() >= 32_768 {
+                    flush(&mut local, &mut out);
                 }
             }
-            Ok((local, out))
-        },
-    )
+        }
+        Ok((local, out))
+    })
     .try_for_each(|res| -> Result<()> {
         let (mut local, mut out) = res?;
         if !local.is_empty() {
@@ -143,9 +134,8 @@ where
         Ok(())
     })?;
     let mut maps = shards.map(|m| m.into_inner().unwrap());
-    let extra: usize = maps[1..].iter().map(|m| m.len()).sum();
     let mut out = std::mem::take(&mut maps[0]);
-    out.reserve(extra);
+    out.reserve(maps[1..].iter().map(|m| m.len()).sum());
     for m in &mut maps[1..] {
         out.extend(std::mem::take(m));
     }
@@ -165,6 +155,11 @@ fn span_at(tok: &[u32], i: usize) -> usize {
     } else {
         (tok[i + 1] & !SPAN_TAG) as usize
     }
+}
+
+#[inline(always)]
+fn span_ok(sum: usize, max_len: usize) -> bool {
+    sum <= 2 || sum < max_len
 }
 
 #[inline(always)]
@@ -194,215 +189,78 @@ fn char_role(bi: usize, c: char, end: usize) -> usize {
     usize::from(bi > 0) | (usize::from(bi + c.len_utf8() == end) << 1)
 }
 
-struct CharTable {
-    pages: Vec<u16>,
-    dirty: Vec<u16>,
-    slots: Vec<(u8, u64)>,
-}
-
-impl CharTable {
-    fn new() -> Self {
-        Self {
-            pages: vec![u16::MAX; UNICODE_LEN >> PAGE_BITS],
-            dirty: Vec::new(),
-            slots: Vec::new(),
-        }
-    }
-
-    #[inline(always)]
-    fn add(&mut self, c: char, bit: u8, wt: u64) {
-        let (p, off) = ((c as usize) >> PAGE_BITS, (c as usize) & (PAGE_LEN - 1));
-        if self.pages[p] == u16::MAX {
-            self.pages[p] = (self.slots.len() >> PAGE_BITS) as u16;
-            self.dirty.push(p as u16);
-            self.slots.resize(self.slots.len() + PAGE_LEN, (0, 0));
-        }
-        let e = &mut self.slots[((self.pages[p] as usize) << PAGE_BITS) + off];
-        e.0 |= bit;
-        e.1 = e.1.saturating_add(wt);
-    }
-
-    fn merge_from(&mut self, other: &Self) {
-        for &p in &other.dirty {
-            let src = (other.pages[p as usize] as usize) << PAGE_BITS;
-            for (i, &(m, f)) in other.slots[src..src + PAGE_LEN].iter().enumerate() {
-                if (m != 0 || f != 0)
-                    && let Some(c) = char::from_u32(((p as u32) << PAGE_BITS) | i as u32)
-                {
-                    self.add(c, m, f);
-                }
-            }
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-struct WordSlot {
-    entry_idx: usize,
-    offset_or_len: usize,
-    weight: u64,
-}
-
-struct CharLookup {
-    arena: Vec<u32>,
+struct PageMap<T> {
     page_off: Vec<u32>,
-    shift: usize,
+    dirty: Vec<u32>,
+    arena: Vec<T>,
+    init: T,
 }
 
-impl CharLookup {
+impl<T: Copy> PageMap<T> {
+    fn new(max_idx: usize, init: T) -> Self {
+        Self {
+            page_off: vec![0; max_idx >> PAGE_BITS],
+            dirty: Vec::new(),
+            arena: vec![init; PAGE_LEN],
+            init,
+        }
+    }
+
     #[inline(always)]
-    fn get(&self, c: char, role: usize) -> u32 {
-        let mask = (1 << self.shift) - 1;
-        let idx = ((c as usize) << self.shift) | (role & mask);
+    fn get(&self, idx: usize) -> T {
         self.arena[self.page_off[idx >> PAGE_BITS] as usize + (idx & (PAGE_LEN - 1))]
     }
-}
 
-pub(super) struct Corpus {
-    slots: Vec<u32>,
-    cuts: Vec<usize>,
-    runs: Vec<(u32, u64)>,
-    unit_start: u32,
-    max_len: usize,
-}
-
-struct AlphabetScan {
-    chars: Vec<(char, u8, u64)>,
-    truncated: bool,
-    words: Vec<WordSlot>,
-    heavy: usize,
-}
-
-fn collect_alphabet<S: AsRef<str> + Sync>(
-    trainer: &BpeTrainer,
-    entries: &[(S, u64)],
-    has_affix: bool,
-    workers: usize,
-    progress: &Option<ProgressBar>,
-) -> AlphabetScan {
-    let chunk = entries.len().div_ceil(workers * 4).max(64);
-    let mut parts: Vec<(CharTable, Vec<WordSlot>, Vec<WordSlot>)> = entries
-        .par_chunks(chunk)
-        .enumerate()
-        .with_max_len(1)
-        .map(|(ci, slice)| {
-            let (mut ct, mut hl, mut ul) = (CharTable::new(), Vec::new(), Vec::new());
-            for (off, (word, weight)) in slice.iter().enumerate() {
-                let (s, mut len) = (word.as_ref(), 0usize);
-                for (bi, c) in s.char_indices() {
-                    let role = if has_affix {
-                        char_role(bi, c, s.len())
-                    } else {
-                        0
-                    };
-                    ct.add(c, 1u8 << role, *weight);
-                    len += 1;
-                }
-                if len >= 2 && *weight > 0 {
-                    let item = WordSlot {
-                        entry_idx: ci * chunk + off,
-                        offset_or_len: len,
-                        weight: *weight,
-                    };
-                    if *weight > 1 {
-                        hl.push(item);
-                    } else {
-                        ul.push(item);
-                    }
-                }
-            }
-            if let Some(p) = progress {
-                p.inc(slice.len() as u64);
-            }
-            (ct, hl, ul)
-        })
-        .collect();
-
-    let mut base_ct = CharTable::new();
-    for &c in &trainer.initial_alphabet {
-        base_ct.add(c, INIT_ALPHA_BIT, 0);
-    }
-    let mut words = Vec::with_capacity(parts.iter().map(|p| p.1.len() + p.2.len()).sum());
-    for (ct, hl, _) in &mut parts {
-        base_ct.merge_from(ct);
-        words.append(hl);
-    }
-    let heavy = words.len();
-    for (_, _, mut ul) in parts {
-        words.append(&mut ul);
+    #[inline(always)]
+    fn entry_mut(&mut self, idx: usize) -> &mut T {
+        let p = idx >> PAGE_BITS;
+        if self.page_off[p] == 0 {
+            self.page_off[p] = self.arena.len() as u32;
+            self.dirty.push(p as u32);
+            self.arena.resize(self.arena.len() + PAGE_LEN, self.init);
+        }
+        &mut self.arena[self.page_off[p] as usize + (idx & (PAGE_LEN - 1))]
     }
 
-    base_ct.dirty.sort_unstable();
-    let mut chars = Vec::with_capacity(base_ct.dirty.len() * 16);
-    for p in base_ct.dirty {
-        let base = (base_ct.pages[p as usize] as usize) << PAGE_BITS;
-        for (off, &(m, f)) in base_ct.slots[base..base + PAGE_LEN].iter().enumerate() {
-            if (m != 0 || f != 0)
-                && let Some(c) = char::from_u32(((p as u32) << PAGE_BITS) | off as u32)
-            {
-                chars.push((c, m, f));
+    fn for_each(&self, mut f: impl FnMut(usize, T)) {
+        for &p in &self.dirty {
+            let src = self.page_off[p as usize] as usize;
+            let base = (p as usize) << PAGE_BITS;
+            for (i, &v) in self.arena[src..src + PAGE_LEN].iter().enumerate() {
+                f(base + i, v);
             }
         }
     }
-    let truncated = trainer.limit_alphabet.is_some_and(|lim| {
-        let cut = chars.len() > lim;
-        if cut {
-            if lim > 0 {
-                chars.select_nth_unstable_by_key(lim - 1, |&(c, m, f)| {
-                    let in_init = (m & INIT_ALPHA_BIT) != 0;
-                    (!in_init, Reverse(if in_init { 0 } else { f }), c as u32)
-                });
-            }
-            chars.truncate(lim);
-            chars.sort_unstable_by_key(|&(c, _, _)| c as u32);
-        }
-        cut
-    });
-    AlphabetScan {
-        chars,
-        truncated,
-        words,
-        heavy,
-    }
+}
+
+#[inline(always)]
+fn lookup_char(&(ref map, shift): &CharLookup, c: char, bi: usize, end: usize) -> u32 {
+    let role = if shift == 0 { 0 } else { char_role(bi, c, end) };
+    map.get(((c as usize) << shift) | role)
 }
 
 fn intern_initial_vocab(
     trainer: &BpeTrainer,
+    pre: &str,
+    suf: &str,
     chars: &[(char, u8, u64)],
 ) -> Result<(AHashMap<CompactString, u32>, Vec<CompactString>, CharLookup)> {
-    let pre = trainer.continuing_subword_prefix.as_deref().unwrap_or("");
-    let suf = trainer.end_of_word_suffix.as_deref().unwrap_or("");
     let has_affix = !pre.is_empty() || !suf.is_empty();
     let shift = if has_affix { 2 } else { 0 };
     let decorated = [false, !pre.is_empty(), !suf.is_empty(), has_affix];
     let affixes = [("", ""), (pre, ""), ("", suf), (pre, suf)];
-
-    let (mut w2id, mut id2w) = (
-        AHashMap::with_capacity(trainer.vocab_size),
-        Vec::with_capacity(trainer.vocab_size),
-    );
+    let mut w2id = AHashMap::with_capacity(trainer.vocab_size);
+    let mut id2w = Vec::with_capacity(trainer.vocab_size);
     for t in &trainer.special_tokens {
         intern_token(&t.content, &mut w2id, &mut id2w)?;
     }
-    let (mut arena, mut page_off) = (
-        vec![SEP; PAGE_LEN],
-        vec![0u32; (UNICODE_LEN << shift) >> PAGE_BITS],
-    );
-    let mut bind = |c: char, role: usize, id: u32| {
-        let idx = ((c as usize) << shift) | role;
-        let p = idx >> PAGE_BITS;
-        if page_off[p] == 0 {
-            page_off[p] = arena.len() as u32;
-            arena.resize(arena.len() + PAGE_LEN, SEP);
-        }
-        arena[page_off[p] as usize + (idx & (PAGE_LEN - 1))] = id;
-    };
+    let mut map = PageMap::new(UNICODE_LEN << shift, SEP);
     let (mut utf8, mut buf) = ([0u8; 4], String::new());
     for &(c, _, _) in chars {
         let (id, _) = intern_token(c.encode_utf8(&mut utf8), &mut w2id, &mut id2w)?;
         for (role, &is_dec) in decorated.iter().enumerate().take(1 << shift) {
             if !is_dec {
-                bind(c, role, id);
+                *map.entry_mut(((c as usize) << shift) | role) = id;
             }
         }
     }
@@ -411,19 +269,21 @@ fn intern_initial_vocab(
             if (mask & (1 << role)) != 0 {
                 buf.clear();
                 buf.extend([affixes[role].0, c.encode_utf8(&mut utf8), affixes[role].1]);
-                bind(c, role, intern_token(&buf, &mut w2id, &mut id2w)?.0);
+                *map.entry_mut(((c as usize) << shift) | role) =
+                    intern_token(&buf, &mut w2id, &mut id2w)?.0;
             }
         }
     }
-    Ok((
-        w2id,
-        id2w,
-        CharLookup {
-            arena,
-            page_off,
-            shift,
-        },
-    ))
+    Ok((w2id, id2w, (map, shift)))
+}
+
+pub(super) struct Corpus {
+    slots: Vec<u32>,
+    cuts: Vec<usize>,
+    runs: Vec<(u32, u64)>,
+    unit_start: u32,
+    pair_volume: u64,
+    max_len: usize,
 }
 
 impl Corpus {
@@ -443,7 +303,7 @@ impl Corpus {
                 continue;
             }
             let (cur, s) = (v & ID_MASK, span_at(slice, i));
-            if prev != SEP && (prev_s + s <= 2 || prev_s + s < self.max_len) {
+            if prev != SEP && span_ok(prev_s + s, self.max_len) {
                 let gp = (start + prev_p) as u32;
                 if gp >= run_end {
                     (wt, run_end) = advance_run(&self.runs, &mut r_idx, self.unit_start, gp, bound);
@@ -455,62 +315,116 @@ impl Corpus {
         Ok(())
     }
 
-    pub(super) fn build<S: AsRef<str> + Sync>(
+    pub(super) fn build(
         trainer: &BpeTrainer,
-        entries: &[(S, u64)],
+        mut words: Vec<(&str, u32, u64)>,
         progress: &Option<ProgressBar>,
     ) -> Result<(AHashMap<CompactString, u32>, Vec<CompactString>, Self)> {
-        let has_affix = trainer
-            .continuing_subword_prefix
-            .as_deref()
-            .is_some_and(|p| !p.is_empty())
-            || trainer
-                .end_of_word_suffix
-                .as_deref()
-                .is_some_and(|s| !s.is_empty());
+        let total_words = words.len();
+        let pre = trainer.continuing_subword_prefix.as_deref().unwrap_or("");
+        let suf = trainer.end_of_word_suffix.as_deref().unwrap_or("");
+        let has_affix = !pre.is_empty() || !suf.is_empty();
         let workers = rayon::current_num_threads().max(1);
-        trainer.update_progress(progress, entries.len(), "Tokenize words");
+        trainer.update_progress(progress, total_words, "Tokenize words");
 
-        let AlphabetScan {
-            chars,
-            truncated,
-            mut words,
-            mut heavy,
-        } = collect_alphabet(trainer, entries, has_affix, workers, progress);
-        let (w2id, id2w, lookup) = intern_initial_vocab(trainer, &chars)?;
+        let chunk = words.len().div_ceil(workers * 4).max(64);
+        let parts: Vec<_> = words
+            .par_chunks_mut(chunk)
+            .with_max_len(1)
+            .map(|slice| {
+                let mut ct = PageMap::new(UNICODE_LEN, (0u8, 0u64));
+                for (s, len_out, wt) in slice.iter_mut() {
+                    let mut n = 0usize;
+                    for (bi, c) in s.char_indices() {
+                        let role = usize::from(has_affix) * char_role(bi, c, s.len());
+                        let e = ct.entry_mut(c as usize);
+                        e.0 |= 1u8 << role;
+                        e.1 = e.1.saturating_add(*wt);
+                        n += 1;
+                    }
+                    *len_out = u32::try_from(n).unwrap_or(u32::MAX);
+                }
+                if let Some(p) = progress {
+                    p.inc(slice.len() as u64);
+                }
+                ct
+            })
+            .collect();
+
+        let mut base_ct = PageMap::new(UNICODE_LEN, (0u8, 0u64));
+        for &c in &trainer.initial_alphabet {
+            base_ct.entry_mut(c as usize).0 |= INIT_ALPHA_BIT;
+        }
+        for ct in parts {
+            ct.for_each(|idx, (m, f)| {
+                if m != 0 || f != 0 {
+                    let e = base_ct.entry_mut(idx);
+                    e.0 |= m;
+                    e.1 = e.1.saturating_add(f);
+                }
+            });
+        }
+        base_ct.dirty.sort_unstable();
+        let mut chars = Vec::with_capacity(base_ct.dirty.len() * 16);
+        base_ct.for_each(|idx, (m, f)| {
+            if (m != 0 || f != 0)
+                && let Some(c) = char::from_u32(idx as u32)
+            {
+                chars.push((c, m, f));
+            }
+        });
+        let truncated = trainer.limit_alphabet.is_some_and(|lim| chars.len() > lim);
+        if let Some(lim) = trainer.limit_alphabet.filter(|_| truncated) {
+            if lim > 0 {
+                chars.select_nth_unstable_by_key(lim - 1, |&(c, m, f)| {
+                    let init = (m & INIT_ALPHA_BIT) != 0;
+                    (!init, Reverse(if init { 0 } else { f }), c as u32)
+                });
+            }
+            chars.truncate(lim);
+            chars.sort_unstable_by_key(|&(c, _, _)| c as u32);
+        }
+        let (w2id, id2w, lookup) = intern_initial_vocab(trainer, pre, suf, &chars)?;
 
         if truncated {
-            words = words
-                .into_par_iter()
+            let keep = |s: &str| {
+                s.char_indices()
+                    .filter(|&(b, c)| lookup_char(&lookup, c, b, s.len()) != SEP)
+                    .count()
+            };
+            words
+                .par_iter_mut()
                 .with_min_len(256)
-                .filter_map(|mut w| {
-                    let s = entries[w.entry_idx].0.as_ref();
-                    let n = s
-                        .char_indices()
-                        .filter(|&(bi, c)| lookup.get(c, char_role(bi, c, s.len())) != SEP)
-                        .count();
-                    (n >= 2).then(|| {
-                        w.offset_or_len = n;
-                        w
-                    })
-                })
-                .collect();
-            heavy = words.iter().take_while(|w| w.weight > 1).count();
+                .for_each(|(s, n, wt)| {
+                    if *wt > 0 && *n >= 2 {
+                        *n = u32::try_from(keep(s)).unwrap_or(u32::MAX);
+                    }
+                });
         }
-        words[..heavy].par_sort_unstable_by_key(|w| Reverse(w.weight));
-
-        let (mut runs, mut pos) = (Vec::<(u32, u64)>::new(), 1usize);
-        for (i, w) in words.iter_mut().enumerate() {
-            let next = pos
-                .checked_add(w.offset_or_len + 1)
-                .filter(|&n| n < SPAN_TAG as usize)
-                .ok_or(BpeTrainerError::CorpusTooLarge)?;
-            if i < heavy && runs.last().map(|r| r.1) != Some(w.weight) {
-                runs.push((pos as u32, w.weight));
+        words.retain(|&(_, n, wt)| wt > 0 && n >= 2);
+        let mut heavy = 0;
+        for i in 0..words.len() {
+            if words[i].2 > 1 {
+                words.swap(heavy, i);
+                heavy += 1;
             }
-            (w.offset_or_len, pos) = (pos, next);
         }
-        let unit_start = words.get(heavy).map_or(pos, |w| w.offset_or_len) as u32;
+        words[..heavy].par_sort_unstable_by_key(|w| Reverse(w.2));
+
+        let (mut runs, mut pos, mut pair_volume) = (Vec::<(u32, u64)>::new(), 1usize, 0u64);
+        for (i, w) in words.iter_mut().enumerate() {
+            let n = w.1 as usize;
+            let next = pos
+                .checked_add(n + 1)
+                .filter(|&x| x < SPAN_TAG as usize)
+                .ok_or(BpeTrainerError::CorpusTooLarge)?;
+            pair_volume = pair_volume.saturating_add(((n - 1) as u64).saturating_mul(w.2));
+            if i < heavy && runs.last().map(|r| r.1) != Some(w.2) {
+                runs.push((pos as u32, w.2));
+            }
+            (w.1, pos) = (pos as u32, next);
+        }
+        let unit_start = words.get(heavy).map_or(pos as u32, |w| w.1);
         if runs.is_empty() {
             runs.push((0, 0));
         }
@@ -520,11 +434,9 @@ impl Corpus {
         if !words.is_empty() {
             let group = words.len().div_ceil(workers * 4).max(64);
             let (mut slices, mut rest) = (Vec::new(), &mut slots[1..]);
-            for (ci, wc) in words.chunks(group).enumerate() {
-                let len = words
-                    .get((ci + 1) * group)
-                    .map_or(rest.len(), |x| x.offset_or_len - wc[0].offset_or_len);
-                let (h, t) = rest.split_at_mut(len);
+            for (i, wc) in words.chunks(group).enumerate() {
+                let end = words.get((i + 1) * group).map_or(pos as u32, |x| x.1);
+                let (h, t) = rest.split_at_mut((end - wc[0].1) as usize);
                 slices.push((wc, h));
                 rest = t;
             }
@@ -533,10 +445,9 @@ impl Corpus {
                 .with_max_len(1)
                 .for_each(|(wc, out)| {
                     let mut j = 0;
-                    for w in wc {
-                        let s = entries[w.entry_idx].0.as_ref();
+                    for &(s, _, _) in wc {
                         for (bi, c) in s.char_indices() {
-                            let id = lookup.get(c, char_role(bi, c, s.len()));
+                            let id = lookup_char(&lookup, c, bi, s.len());
                             if id != SEP {
                                 out[j] = id;
                                 j += 1;
@@ -547,16 +458,18 @@ impl Corpus {
                     }
                 });
         }
-        trainer.finalize_progress(progress, entries.len(), "Tokenize words");
+        drop(words);
+        trainer.finalize_progress(progress, total_words, "Tokenize words");
 
+        let cap = (pos >> 15).clamp(1, u16::MAX as usize);
         let target = if workers > 1 {
-            (workers * 4).min((pos >> 14).max(1))
+            (workers * 2).min(cap)
         } else {
             1
         };
         let mut cuts = vec![0];
         for k in 1..target {
-            let mut x = (pos * k / target).max(cuts[cuts.len() - 1] + 1);
+            let mut x = (pos * k / target).max(*cuts.last().unwrap() + 1);
             while x < pos && slots[x] != SEP {
                 x += 1;
             }
@@ -564,20 +477,19 @@ impl Corpus {
                 cuts.push(x);
             }
         }
-        if cuts[cuts.len() - 1] < pos {
+        if *cuts.last().unwrap() < pos {
             cuts.push(pos);
         }
-        Ok((
-            w2id,
-            id2w,
-            Self {
-                slots,
-                cuts,
-                runs,
-                unit_start,
-                max_len: trainer.max_token_length.unwrap_or(usize::MAX),
-            },
-        ))
+        let max_len = trainer.max_token_length.unwrap_or(usize::MAX);
+        let corpus = Self {
+            slots,
+            cuts,
+            runs,
+            unit_start,
+            pair_volume,
+            max_len,
+        };
+        Ok((w2id, id2w, corpus))
     }
 }
 
@@ -619,18 +531,26 @@ fn bump_u8(cell: &AtomicU8, add: u8, cap: u8) {
     });
 }
 
+#[inline(always)]
+fn max_pair_bound(init_vocab: u32, slots_len: usize) -> usize {
+    (init_vocab as usize)
+        .saturating_mul(init_vocab as usize)
+        .min(slots_len)
+}
+
 #[derive(Default)]
 struct Shard {
     pairs: AHashMap<u64, (AtomicU64, Positions)>,
-    inbox: Vec<Delta>,
+    inbox: Vec<FlatDelta>,
     out: Vec<(u64, u64)>,
 }
 
 /// Sharded inverted pair index coupled with an octave-partitioned 64-bit monotone radix queue.
+#[derive(Default)]
 pub(super) struct PairIndex {
     shards: Vec<Shard>,
-    octaves: [Vec<u64>; BITS],
-    radix: [Vec<u64>; BITS],
+    octaves: Vec<Vec<u64>>,
+    radix: Vec<Vec<u64>>,
     ready: Vec<u64>,
     scratch: Vec<(u64, u64)>,
     cursor: u64,
@@ -651,27 +571,32 @@ impl PairIndex {
         progress: &Option<ProgressBar>,
     ) -> Result<Self> {
         let floor = min_frequency.max(1);
-        let max_pairs = (init_vocab as usize)
-            .saturating_mul(init_vocab as usize)
-            .min(corpus.slots.len());
-        let auto_wm = if max_pairs <= budget.saturating_mul(16) {
+        let max_pairs = max_pair_bound(init_vocab, corpus.slots.len());
+        let comb_wm = if max_pairs <= budget.saturating_mul(16) {
             floor
         } else {
             ((max_pairs / budget.max(1).saturating_mul(8)) as u64).clamp(floor, BITS as u64)
         };
-        let wm = init_wm.unwrap_or(auto_wm).max(floor);
+        let vol_wm = if budget == 0 {
+            floor
+        } else {
+            (corpus.pair_volume / (budget as u64).saturating_mul(256))
+                .min((corpus.slots.len() >> 11) as u64)
+        };
+        let wm = init_wm.unwrap_or(comb_wm.max(vol_wm)).max(floor);
         let stripes = corpus.cuts.len().saturating_sub(1).max(1);
+        let pool = (0..stripes)
+            .map(|i| StripeCollector::new(i as u16))
+            .collect();
         let mut idx = Self {
             shards: (0..BITS).map(|_| Shard::default()).collect(),
-            octaves: std::array::from_fn(|_| Vec::new()),
-            radix: std::array::from_fn(|_| Vec::new()),
-            ready: Vec::new(),
-            scratch: Vec::new(),
-            cursor: 0,
-            pool: (0..stripes).map(|_| StripeCollector::new()).collect(),
+            octaves: vec![Vec::new(); BITS],
+            radix: vec![Vec::new(); BITS],
+            pool,
             init_vocab,
             floor,
             watermark: wm,
+            ..Default::default()
         };
         idx.scan_corpus(corpus, None, total_words, progress)?;
         Ok(idx)
@@ -691,8 +616,7 @@ impl PairIndex {
         if total < self.watermark {
             return;
         }
-        let oct = oct_of(total);
-        if self.cursor > 0 && oct > oct_of(self.cursor) {
+        if self.cursor > 0 && total > self.cursor {
             let ao = oct_of(self.cursor);
             self.octaves[ao].append(&mut self.ready);
             for slot in &mut self.radix[..=ao] {
@@ -700,26 +624,19 @@ impl PairIndex {
             }
             self.cursor = 0;
         }
+        let oct = oct_of(total);
         if self.cursor == 0 || oct < oct_of(self.cursor) {
-            return self.octaves[oct].push(key);
+            self.octaves[oct].push(key);
+        } else {
+            self.radix[radix_bucket(self.cursor, total)].push(key);
         }
-        if total > self.cursor {
-            let b = radix_bucket(self.cursor, total);
-            let (low, high) = self.radix.split_at_mut(b);
-            high[0].append(&mut self.ready);
-            for slot in low {
-                high[0].append(slot);
-            }
-            self.cursor = total;
-        }
-        self.radix[radix_bucket(self.cursor, total)].push(key);
     }
 
     #[inline]
-    fn pair_count(&self, key: u64) -> u64 {
-        self.shards[shard_of(key)]
+    fn pair_count(&self, k: u64) -> u64 {
+        self.shards[shard_of(k)]
             .pairs
-            .get(&key)
+            .get(&k)
             .map_or(0, |v| v.0.load(Relaxed))
     }
 
@@ -761,11 +678,8 @@ impl PairIndex {
                 && let ao = oct_of(self.cursor)
                 && let Some(b) = (1..=ao).find(|&i| !self.radix[i].is_empty())
             {
-                (
-                    std::mem::take(&mut self.radix[b]),
-                    ao,
-                    self.cursor & !((1u64 << b) - 1),
-                )
+                let mask = !((1u64 << b) - 1);
+                (std::mem::take(&mut self.radix[b]), ao, self.cursor & mask)
             } else {
                 self.cursor = 0;
                 let oct = (0..BITS).rev().find(|&o| !self.octaves[o].is_empty())?;
@@ -800,8 +714,8 @@ impl PairIndex {
         let (_, mut pos) = self.shards[shard_of(key)].pairs.remove(&key).unwrap();
         if !pos.is_sorted() {
             pos.sort_unstable();
-            pos.dedup();
         }
+        pos.dedup();
         (unpack_pair(key), pos)
     }
 
@@ -836,21 +750,17 @@ impl PairIndex {
                 return Ok(());
             }
         }
-        let cuts = &corpus.cuts;
-        let wm_u8 = self.watermark.min(255) as u8;
+        let (cuts, wm, wm_u8) = (&corpus.cuts, self.watermark, self.watermark.min(255) as u8);
         let n = cuts.len() - 1;
-        let max_pairs = (self.init_vocab as usize)
-            .saturating_mul(self.init_vocab as usize)
-            .min(corpus.slots.len());
-        let use_cm = only.is_none() && wm_u8 >= 2 && max_pairs > 65_536;
-        let cm_len = if use_cm {
+        let max_pairs = max_pair_bound(self.init_vocab, corpus.slots.len());
+        let cm_len = if only.is_none() && wm_u8 >= 2 && max_pairs > 65_536 {
             (max_pairs * 2).next_power_of_two().min(1 << 23)
         } else {
             0
         };
         let cm_mask = cm_len.saturating_sub(1);
         let cm: Vec<AtomicU8> = (0..cm_len).map(|_| AtomicU8::new(0)).collect();
-        if use_cm {
+        if cm_len > 0 {
             (0..n).into_par_iter().with_max_len(1).for_each(|si| {
                 let _ = corpus.scan_live(
                     &corpus.slots[cuts[si]..cuts[si + 1]],
@@ -867,56 +777,69 @@ impl PairIndex {
                 );
             });
         }
-        let accumulate = |si: usize, map: &mut AHashMap<u64, (u64, Positions)>| -> Result<()> {
-            corpus.scan_live(
-                &corpus.slots[cuts[si]..cuts[si + 1]],
-                cuts[si],
-                |l, r, pos, wt| {
-                    if only.is_some_and(|cid| l != cid && r != cid) {
-                        return Ok(());
-                    }
-                    let key = pack_pair(l, r);
-                    if use_cm {
-                        let (h1, h2) = cm_buckets(key, cm_mask);
-                        if cm[h1].load(Relaxed) < wm_u8 || cm[h2].load(Relaxed) < wm_u8 {
-                            return Ok(());
-                        }
-                    }
-                    let e = map.entry(key).or_default();
-                    e.0 =
-                        e.0.checked_add(wt)
-                            .filter(|&sum| sum <= i64::MAX as u64)
-                            .ok_or(BpeTrainerError::PairCountOverflow)?;
-                    e.1.push(pos);
-                    Ok(())
-                },
-            )
+        let min_emit = if n <= 1 && cuts[n] <= (1 << 17) {
+            wm
+        } else {
+            1
         };
-        let min_emit = if n <= 1 { self.watermark } else { 1 };
         self.pool[..n]
             .par_iter_mut()
             .enumerate()
             .with_max_len(1)
             .try_for_each(|(si, col)| -> Result<()> {
-                let mut map = AHashMap::new();
-                accumulate(si, &mut map)?;
-                for (key, (count, pb)) in map {
-                    if count >= min_emit {
-                        col.emit(key, count as i64, pb);
-                    }
+                col.pos_buf.clear();
+                let (mut cur, end) = (cuts[si], cuts[si + 1]);
+                if cm_len == 0 && only.is_none() {
+                    col.pos_buf.reserve(end - cur);
                 }
+                let mut map: AHashMap<u64, (u64, u32, u32)> = AHashMap::new();
+                while cur < end {
+                    let mut hi = (cur + (1 << 17)).min(end);
+                    while hi < end && corpus.slots[hi] != SEP {
+                        hi += 1;
+                    }
+                    col.links.clear();
+                    corpus.scan_live(&corpus.slots[cur..hi], cur, |l, r, pos, wt| {
+                        if only.is_some_and(|cid| l != cid && r != cid) {
+                            return Ok(());
+                        }
+                        let key = pack_pair(l, r);
+                        if cm_len > 0 {
+                            let (h1, h2) = cm_buckets(key, cm_mask);
+                            if cm[h1].load(Relaxed) < wm_u8 || cm[h2].load(Relaxed) < wm_u8 {
+                                return Ok(());
+                            }
+                        }
+                        let idx = col.links.len() as u32;
+                        let e = map.entry(key).or_insert((0, u32::MAX, 0));
+                        e.0 =
+                            e.0.checked_add(wt)
+                                .filter(|&s| s <= i64::MAX as u64)
+                                .ok_or(BpeTrainerError::PairCountOverflow)?;
+                        col.links.push((pos, e.1));
+                        (e.1, e.2) = (idx, e.2 + 1);
+                        Ok(())
+                    })?;
+                    for (k, (c, head, len)) in map.drain() {
+                        if c >= min_emit {
+                            col.emit_chain(k, c as i64, head, len);
+                        }
+                    }
+                    cur = hi;
+                }
+                col.links = Vec::new();
                 if only.is_none()
                     && total_words > 0
                     && let Some(p) = progress
                 {
-                    let step = (total_words * (si + 1)) / n - (total_words * si) / n;
-                    if step > 0 {
-                        p.inc(step as u64);
-                    }
+                    p.inc(((total_words * (si + 1)) / n - (total_words * si) / n) as u64);
                 }
                 Ok(())
             })?;
         self.commit_pool(n, None)?;
+        for col in &mut self.pool[..n] {
+            col.pos_buf.shrink_to(4096);
+        }
         Ok(())
     }
 
@@ -930,8 +853,9 @@ impl PairIndex {
         let workers = rayon::current_num_threads();
         let total_occ: usize = rules.iter().map(|(_, _, p)| p.len()).sum();
         let n = corpus.cuts.len().saturating_sub(1);
-        let parallel = workers > 1 && n > 1 && total_occ >= workers * 512;
-        let min_born = if parallel || collided.is_some() {
+        let par = workers > 1 && n > 1 && total_occ >= 2048;
+        let ways = if par { (total_occ >> 9).clamp(2, n) } else { 1 };
+        let min_born = if par || collided.is_some() {
             1
         } else {
             self.watermark
@@ -941,49 +865,36 @@ impl PairIndex {
         } else {
             rules[0].1
         };
-        let meta = CorpusMeta {
-            runs: &corpus.runs,
-            unit_start: corpus.unit_start,
-            max_len: corpus.max_len,
-        };
+        let meta = (&corpus.runs[..], corpus.unit_start, corpus.max_len);
         let shards = &self.shards[..];
         let step = |s: &mut [u32], b: usize, col: &mut StripeCollector| {
+            col.pos_buf.clear();
+            col.links.clear();
             col.map.resize(vocab_len * 2, u32::MAX);
             let (lo, hi) = (b as u32, (b + s.len()) as u32);
             for &(pair, new_id, ref pos) in rules {
-                let occ = if parallel {
-                    slice_range(pos, lo, hi)
-                } else {
-                    pos
-                };
-                let rule = MergeRule {
-                    min_born,
-                    min_new_id,
-                    pair,
-                    new_id,
-                };
-                merge_stripe(s, b, meta, shards, rule, occ, col);
+                let occ = if par { slice_range(pos, lo, hi) } else { pos };
+                let cfg = (pair, new_id, min_born, min_new_id);
+                col.merge_stripe(s, b, meta, shards, cfg, occ);
             }
         };
-        let active = if !parallel {
+        if !par {
             step(&mut corpus.slots, 0, &mut self.pool[0]);
-            1
         } else {
-            let mut slices = Vec::with_capacity(n);
-            let mut rest = corpus.slots.as_mut_slice();
-            for w in corpus.cuts.windows(2) {
-                let (h, t) = rest.split_at_mut(w[1] - w[0]);
-                slices.push((w[0], h));
+            let (mut slices, mut rest) = (Vec::with_capacity(ways), corpus.slots.as_mut_slice());
+            for k in 0..ways {
+                let (c0, c1) = (corpus.cuts[k * n / ways], corpus.cuts[(k + 1) * n / ways]);
+                let (h, t) = rest.split_at_mut(c1 - c0);
+                slices.push((c0, h));
                 rest = t;
             }
             slices
                 .into_par_iter()
-                .zip(&mut self.pool[..n])
+                .zip(&mut self.pool[..ways])
                 .with_max_len(1)
                 .for_each(|((b, s), col)| step(s, b, col));
-            n
-        };
-        if self.commit_pool(active, collided)?
+        }
+        if self.commit_pool(ways, collided)?
             && let Some(cid) = collided
         {
             self.scan_corpus(corpus, Some(cid), 0, &None)?;
@@ -992,15 +903,16 @@ impl PairIndex {
     }
 
     fn commit_pool(&mut self, active: usize, collided: Option<u32>) -> Result<bool> {
-        let mut mask = 0u64;
+        let (mut mask, mut total_deltas) = (0u64, 0usize);
         for part in &mut self.pool[..active] {
             let mut m = std::mem::take(&mut part.mask);
             mask |= m;
             while m != 0 {
                 let s = m.trailing_zeros() as usize;
                 m &= m - 1;
-                let dst = &mut self.shards[s].inbox;
                 let src = &mut part.by_shard[s];
+                total_deltas += src.len();
+                let dst = &mut self.shards[s].inbox;
                 if dst.is_empty() {
                     std::mem::swap(dst, src);
                 } else {
@@ -1012,11 +924,13 @@ impl PairIndex {
             return Ok(false);
         }
         let wm = self.watermark;
-        let mut need_refresh = if active > 1 {
+        let par_commit = active > 1 && total_deltas >= 1024 && mask.count_ones() >= 4;
+        let mut need_refresh = if par_commit {
+            let pool = &self.pool[..active];
             self.shards
                 .par_iter_mut()
                 .with_max_len(1)
-                .map(|sh| sh.commit(wm, collided))
+                .map(|sh| sh.commit(wm, collided, pool))
                 .try_reduce(|| false, |a, b| Ok(a || b))?
         } else {
             false
@@ -1024,8 +938,8 @@ impl PairIndex {
         while mask != 0 {
             let s = mask.trailing_zeros() as usize;
             mask &= mask - 1;
-            if active <= 1 {
-                need_refresh |= self.shards[s].commit(wm, collided)?;
+            if !par_commit {
+                need_refresh |= self.shards[s].commit(wm, collided, &self.pool[..active])?;
             }
             let mut out = std::mem::take(&mut self.shards[s].out);
             for &(k, t) in &out {
@@ -1034,39 +948,63 @@ impl PairIndex {
             out.clear();
             self.shards[s].out = out;
         }
+        for part in &mut self.pool[..active] {
+            part.pos_buf.clear();
+        }
         Ok(need_refresh)
     }
 }
 
+#[derive(Clone, Copy, Default)]
 struct NeighborGroup {
     tag: u32,
-    first_pos: u32,
-    removed_weight: u64,
-    born_weight: u64,
-    positions: Positions,
+    head: u32,
+    len: u32,
+    removed: u64,
+    born: u64,
 }
 
 #[derive(Default)]
 struct StripeCollector {
+    stripe: u16,
     map: Vec<u32>,
     groups: Vec<NeighborGroup>,
+    links: Vec<(u32, u32)>,
+    pos_buf: Positions,
     mask: u64,
-    by_shard: Vec<Vec<Delta>>,
+    by_shard: Vec<Vec<FlatDelta>>,
 }
 
 impl StripeCollector {
-    fn new() -> Self {
+    fn new(stripe: u16) -> Self {
         Self {
-            by_shard: (0..BITS).map(|_| Vec::new()).collect(),
+            stripe,
+            by_shard: vec![Vec::new(); BITS],
             ..Default::default()
         }
     }
 
     #[inline(always)]
-    fn emit(&mut self, k: u64, d: i64, p: Positions) {
-        let s = shard_of(k);
+    fn push_delta(&mut self, key: u64, diff: i64, off: u32, len: u32) {
+        let s = shard_of(key);
         self.mask |= 1 << s;
-        self.by_shard[s].push((k, d, p));
+        self.by_shard[s].push((key, diff, off, len, self.stripe));
+    }
+
+    #[inline(always)]
+    fn emit_chain(&mut self, key: u64, diff: i64, mut head: u32, len: u32) {
+        let off = self.pos_buf.len();
+        if len > 0 {
+            self.pos_buf.resize(off + len as usize, 0);
+            let mut dst = off + len as usize;
+            while head != u32::MAX {
+                dst -= 1;
+                let (p, next) = self.links[head as usize];
+                self.pos_buf[dst] = p;
+                head = next;
+            }
+        }
+        self.push_delta(key, diff, off as u32, len);
     }
 
     #[inline(always)]
@@ -1077,149 +1015,132 @@ impl StripeCollector {
             *slot = self.groups.len() as u32;
             self.groups.push(NeighborGroup {
                 tag,
-                first_pos: u32::MAX,
-                removed_weight: 0,
-                born_weight: 0,
-                positions: Vec::new(),
+                head: u32::MAX,
+                ..Default::default()
             });
         }
         let g = &mut self.groups[*slot as usize];
-        g.removed_weight += weight;
+        g.removed += weight;
         if let Some(p) = born_pos {
-            g.born_weight += weight;
-            if g.first_pos == u32::MAX {
-                g.first_pos = p;
-            } else if g.positions.is_empty() {
-                g.positions.extend_from_slice(&[g.first_pos, p]);
-            } else {
-                g.positions.push(p);
-            }
+            let idx = self.links.len() as u32;
+            self.links.push((p, g.head));
+            (g.head, g.len, g.born) = (idx, g.len + 1, g.born + weight);
         }
     }
-}
 
-#[derive(Clone, Copy)]
-struct CorpusMeta<'a> {
-    runs: &'a [(u32, u64)],
-    unit_start: u32,
-    max_len: usize,
-}
-
-#[derive(Clone, Copy)]
-struct MergeRule {
-    min_born: u64,
-    min_new_id: u32,
-    pair: Pair,
-    new_id: u32,
-}
-
-#[inline]
-fn merge_stripe(
-    tok: &mut [u32],
-    base: usize,
-    meta: CorpusMeta<'_>,
-    shards: &[Shard],
-    rule: MergeRule,
-    occ: &[u32],
-    col: &mut StripeCollector,
-) {
-    let (a, b) = rule.pair;
-    let id = rule.new_id;
-    let (bound, mut min_pos, mut r_idx, mut run_end, mut wt) =
-        ((base + tok.len()) as u32, 0usize, 0, 0u32, 1u64);
-    for &gp in occ {
-        let p = gp as usize - base;
-        if p < min_pos || (tok[p] & !MULTI_TAG) != a {
-            continue;
-        }
-        let sa = span_at(tok, p);
-        let q = p + sa;
-        let Some(&vb) = tok.get(q) else { continue };
-        if (vb & !MULTI_TAG) != b {
-            continue;
-        }
-        let sb = span_at(tok, q);
-        let (sid, after) = (sa + sb, q + sb);
-        if sid > 2 && sid >= meta.max_len {
-            continue;
-        }
-        min_pos = after;
-        if gp >= run_end {
-            (wt, run_end) = advance_run(meta.runs, &mut r_idx, meta.unit_start, gp, bound);
-        }
-        let vl = tok[p - 1];
-        if vl != SEP {
-            let ls = if (vl & SPAN_TAG) == 0 {
-                1
-            } else {
-                (vl & !SPAN_TAG) as usize
-            };
-            let l = if ls == 1 { vl } else { tok[p - ls] & ID_MASK };
-            if ls + sa <= 2 || ls + sa < meta.max_len {
-                col.record(
-                    0,
-                    l,
-                    wt,
-                    (ls + sid < meta.max_len).then_some(gp - ls as u32),
-                );
+    #[inline]
+    fn merge_stripe(
+        &mut self,
+        tok: &mut [u32],
+        base: usize,
+        (runs, unit_start, max_len): (&[(u32, u64)], u32, usize),
+        shards: &[Shard],
+        ((a, b), id, min_born, min_new_id): (Pair, u32, u64, u32),
+        occ: &[u32],
+    ) {
+        let (bound, mut min_pos, mut r_idx, mut run_end, mut wt) =
+            ((base + tok.len()) as u32, 0usize, 0, 0u32, 1u64);
+        for &gp in occ {
+            let p = gp as usize - base;
+            if p < min_pos || (tok[p] & !MULTI_TAG) != a {
+                continue;
             }
-        }
-        let vr = tok.get(after).copied().unwrap_or(SEP);
-        if vr != SEP {
-            let (r, rs) = (vr & ID_MASK, span_at(tok, after));
-            if sb + rs <= 2 || sb + rs < meta.max_len {
-                col.record(1, r, wt, (sid + rs < meta.max_len).then_some(gp));
+            let sa = span_at(tok, p);
+            let q = p + sa;
+            let Some(&vb) = tok.get(q) else { continue };
+            if (vb & !MULTI_TAG) != b {
+                continue;
             }
-        }
-        let sid_tag = (sid as u32) | SPAN_TAG;
-        (tok[p], tok[q], tok[p + 1], tok[after - 1]) = (id | MULTI_TAG, SPAN_TAG, sid_tag, sid_tag);
-    }
-    let mut taken = std::mem::take(&mut col.groups);
-    for g in taken.drain(..) {
-        col.map[g.tag as usize] = u32::MAX;
-        let (side, nbr) = (g.tag & 1, g.tag >> 1);
-        let (x, y) = if side == 0 { (nbr, a) } else { (b, nbr) };
-        if g.removed_weight != 0 && (x, y) != (a, b) {
-            let k = pack_pair(x, y);
-            if x == id || y == id || x >= rule.min_new_id || y >= rule.min_new_id {
-                col.emit(k, -(g.removed_weight as i64), Vec::new());
-            } else if let Some((cnt, _)) = shards[shard_of(k)].pairs.get(&k) {
-                cnt.fetch_sub(g.removed_weight, Relaxed);
+            let sb = span_at(tok, q);
+            let (sid, after) = (sa + sb, q + sb);
+            if !span_ok(sid, max_len) {
+                continue;
             }
-        }
-        if g.first_pos != u32::MAX && g.born_weight >= rule.min_born {
-            let (u, v) = if side == 0 { (nbr, id) } else { (id, nbr) };
-            col.emit(
-                pack_pair(u, v),
-                g.born_weight as i64,
-                if g.positions.is_empty() {
-                    vec![g.first_pos]
+            min_pos = after;
+            if gp >= run_end {
+                (wt, run_end) = advance_run(runs, &mut r_idx, unit_start, gp, bound);
+            }
+            let vl = tok[p - 1];
+            if vl != SEP {
+                let ls = if vl < SPAN_TAG {
+                    1
                 } else {
-                    g.positions
-                },
-            );
+                    (vl & !SPAN_TAG) as usize
+                };
+                let l = if ls == 1 { vl } else { tok[p - ls] & ID_MASK };
+                if span_ok(ls + sa, max_len) {
+                    self.record(0, l, wt, (ls + sid < max_len).then_some(gp - ls as u32));
+                }
+            }
+            let vr = tok.get(after).copied().unwrap_or(SEP);
+            if vr != SEP {
+                let (r, rs) = (vr & ID_MASK, span_at(tok, after));
+                if span_ok(sb + rs, max_len) {
+                    self.record(1, r, wt, (sid + rs < max_len).then_some(gp));
+                }
+            }
+            let sid_tag = (sid as u32) | SPAN_TAG;
+            (tok[p], tok[q], tok[p + 1], tok[after - 1]) =
+                (id | MULTI_TAG, SPAN_TAG, sid_tag, sid_tag);
         }
+        for i in 0..self.groups.len() {
+            let g = self.groups[i];
+            self.map[g.tag as usize] = u32::MAX;
+            let (side, nbr) = (g.tag & 1, g.tag >> 1);
+            let (x, y) = if side == 0 { (nbr, a) } else { (b, nbr) };
+            if g.removed != 0 && (x, y) != (a, b) {
+                let k = pack_pair(x, y);
+                if x == id || y == id || x >= min_new_id || y >= min_new_id {
+                    self.push_delta(k, -(g.removed as i64), 0, 0);
+                } else if let Some((cnt, _)) = shards[shard_of(k)].pairs.get(&k) {
+                    cnt.fetch_sub(g.removed, Relaxed);
+                }
+            }
+            if g.len > 0 && g.born >= min_born {
+                let (u, v) = if side == 0 { (nbr, id) } else { (id, nbr) };
+                self.emit_chain(pack_pair(u, v), g.born as i64, g.head, g.len);
+            }
+        }
+        self.groups.clear();
+        self.links.clear();
     }
-    col.groups = taken;
 }
 
 impl Shard {
-    fn commit(&mut self, watermark: u64, collided: Option<u32>) -> Result<bool> {
+    fn commit(
+        &mut self,
+        watermark: u64,
+        collided: Option<u32>,
+        pool: &[StripeCollector],
+    ) -> Result<bool> {
         self.out.clear();
         let n = self.inbox.len();
         if n == 0 {
             return Ok(false);
         }
         if n > 1 {
-            self.inbox.sort_by_key(|d| d.0);
+            self.inbox.sort_unstable_by_key(|d| (d.0, d.4, d.2));
         }
+        let extend_pos = |dst: &mut Positions, slice: &[FlatDelta]| {
+            for &(_, _, off, len, stripe) in slice {
+                if len > 0 {
+                    let o = off as usize;
+                    dst.extend_from_slice(&pool[stripe as usize].pos_buf[o..o + len as usize]);
+                }
+            }
+        };
+        let to_u64 = |v: i128| {
+            i64::try_from(v)
+                .map_err(|_| BpeTrainerError::PairCountOverflow)
+                .map(|x| x as u64)
+        };
         let (mut need_refresh, mut i) = (false, 0);
         while i < n {
             let (start, key) = (i, self.inbox[i].0);
             let (mut signed, mut add_len) = (0i128, 0usize);
             while i < n && self.inbox[i].0 == key {
                 signed += i128::from(self.inbox[i].1);
-                add_len += self.inbox[i].2.len();
+                add_len += self.inbox[i].3 as usize;
                 i += 1;
             }
             if let Some((cnt, old_pos)) = self.pairs.get_mut(&key) {
@@ -1228,14 +1149,11 @@ impl Shard {
                 if next < i128::from(watermark) {
                     self.pairs.remove(&key);
                 } else {
-                    let total =
-                        i64::try_from(next).map_err(|_| BpeTrainerError::PairCountOverflow)? as u64;
+                    let total = to_u64(next)?;
                     cnt.store(total, Relaxed);
                     if add_len > 0 {
                         old_pos.reserve(add_len);
-                        for d in &mut self.inbox[start..i] {
-                            old_pos.append(&mut d.2);
-                        }
+                        extend_pos(old_pos, &self.inbox[start..i]);
                     }
                     if total > prev {
                         self.out.push((key, total));
@@ -1251,18 +1169,9 @@ impl Shard {
                     need_refresh = true;
                 }
                 if signed >= i128::from(watermark) && add_len > 0 {
-                    let total = i64::try_from(signed)
-                        .map_err(|_| BpeTrainerError::PairCountOverflow)?
-                        as u64;
-                    let pos = if start + 1 == i {
-                        std::mem::take(&mut self.inbox[start].2)
-                    } else {
-                        let mut p = Vec::with_capacity(add_len);
-                        for d in &mut self.inbox[start..i] {
-                            p.append(&mut d.2);
-                        }
-                        p
-                    };
+                    let total = to_u64(signed)?;
+                    let mut pos = Vec::with_capacity(add_len);
+                    extend_pos(&mut pos, &self.inbox[start..i]);
                     self.pairs.insert(key, (AtomicU64::new(total), pos));
                     self.out.push((key, total));
                 }

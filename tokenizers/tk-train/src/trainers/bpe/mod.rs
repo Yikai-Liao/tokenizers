@@ -300,10 +300,8 @@ impl BpeTrainer {
 
     #[inline]
     pub(super) fn format_merge_token(&self, pair: Pair, id2w: &[CompactString]) -> CompactString {
-        let (a, mut b) = (
-            id2w[pair.0 as usize].as_str(),
-            id2w[pair.1 as usize].as_str(),
-        );
+        let a = id2w[pair.0 as usize].as_str();
+        let mut b = id2w[pair.1 as usize].as_str();
         if let Some(pre) = &self.continuing_subword_prefix
             && let Some(rest) = b.strip_prefix(pre)
         {
@@ -317,17 +315,16 @@ impl BpeTrainer {
 
     pub(super) fn finish_parts(
         &self,
-        w2id: AHashMap<CompactString, u32>,
         id2w: Vec<CompactString>,
         merges: Vec<(Pair, u32)>,
     ) -> (Vocab, Merges, Vec<AddedToken>) {
-        drop(w2id);
         let s = |id: u32| id2w[id as usize].to_string();
         let merges: Merges = merges.into_iter().map(|(p, _)| (s(p.0), s(p.1))).collect();
-        let mut vocab = Vocab::with_capacity(id2w.len());
-        for (id, tok) in id2w.into_iter().enumerate() {
-            vocab.insert(tok.into_string(), id as u32);
-        }
+        let vocab = id2w
+            .into_iter()
+            .enumerate()
+            .map(|(id, tok)| (tok.into_string(), id as u32))
+            .collect();
         (vocab, merges, self.special_tokens.clone())
     }
 
@@ -351,67 +348,66 @@ impl BpeTrainer {
         &self,
         word_counts: &AHashMap<CompactString, u64>,
     ) -> Result<(Vocab, Merges, Vec<AddedToken>)> {
-        let entries: Vec<(&str, u64)> = word_counts.iter().map(|(w, &c)| (w.as_str(), c)).collect();
-        self.train_slice(&entries, None)
+        let words = word_counts
+            .iter()
+            .map(|(w, &c)| (w.as_str(), 0, c))
+            .collect();
+        self.train_words(words, None)
     }
 
-    fn train_slice<S: AsRef<str> + Sync>(
+    fn train_words(
         &self,
-        entries: &[(S, u64)],
+        words: Vec<(&str, u32, u64)>,
         init_wm: Option<u64>,
     ) -> Result<(Vocab, Merges, Vec<AddedToken>)> {
+        let total_words = words.len();
         let progress = self.setup_progress();
-        let (mut w2id, mut id2w, mut corpus) = engine::Corpus::build(self, entries, &progress)?;
-        let (init_vocab, budget) = (
-            id2w.len() as u32,
-            self.vocab_size.saturating_sub(id2w.len()),
-        );
+        let (mut w2id, mut id2w, mut corpus) = engine::Corpus::build(self, words, &progress)?;
+        let init_vocab = id2w.len() as u32;
+        let budget = self.vocab_size.saturating_sub(id2w.len());
 
-        self.update_progress(&progress, entries.len(), "Count pairs");
+        self.update_progress(&progress, total_words, "Count pairs");
         let mut index = engine::PairIndex::build(
             &corpus,
             init_vocab,
             budget,
             self.min_frequency,
             init_wm,
-            entries.len(),
+            total_words,
             &progress,
         )?;
-        self.finalize_progress(&progress, entries.len(), "Count pairs");
+        self.finalize_progress(&progress, total_words, "Count pairs");
 
         self.update_progress(&progress, self.vocab_size, "Compute merges");
         let (mut merges, mut batch, mut seen_reuse) = (Vec::new(), Vec::new(), AHashSet::new());
-        let (mut seen_l, mut seen_r, mut gen_id) = (Vec::new(), Vec::new(), 0u32);
+        let (mut seen, mut gen_id) = (Vec::<(u32, u32)>::new(), 0u32);
         // Group consecutive merges into a prefix-commuting batch when they are pairwise
         // non-interfering in exact sequential BPE order:
         // 1. Self-overlapping pairs (`a == b`, e.g. `###`) alter parity counts and run solo.
-        // 2. Boundary-adjacent pairs (`seen_r[a] == gen_id` or `seen_l[b] == gen_id`, e.g. `AB`
+        // 2. Boundary-adjacent pairs (`seen[a].1 == gen_id` or `seen[b].0 == gen_id`, e.g. `AB`
         //    followed by `BC` in `ABC`) compete for shared tokens and terminate the batch.
         // 3. String collisions with an existing token ID (`existed`) may boost a live token's
         //    pair counts immediately and therefore close (or stay out of) a multi-rule batch.
         // Note: no newly born pair `(u, id)` from `(a, b) -> id` can preempt a subsequent
         // batched pair `(c, d)`, because every `u a b` occurrence already contributed to `(u, a)`
         // with at least `count(u, id)` and shorter span; if `(u, id)` would outrank `(c, d)`,
-        // `(u, a)` already preceded `(c, d)` in queue order and tripped `seen_l[a] == gen_id`.
+        // `(u, a)` already preceded `(c, d)` in queue order and tripped `seen[a].0 == gen_id`.
         while w2id.len() < self.vocab_size {
             batch.clear();
             gen_id = gen_id.wrapping_add(1).max(1);
             if gen_id == 1 {
-                seen_l.fill(0);
-                seen_r.fill(0);
+                seen.fill((0, 0));
             }
-            seen_l.resize(id2w.len(), 0);
-            seen_r.resize(id2w.len(), 0);
-            let mut collided = None;
-            let mut added = 0u64;
+            seen.resize(id2w.len(), (0, 0));
+            let (mut collided, mut added) = (None, 0u64);
             while w2id.len() < self.vocab_size {
                 let Some((pair, _)) = index.peek_certified() else {
                     break;
                 };
                 if !batch.is_empty()
                     && (pair.0 == pair.1
-                        || seen_r[pair.0 as usize] == gen_id
-                        || seen_l[pair.1 as usize] == gen_id)
+                        || seen[pair.0 as usize].1 == gen_id
+                        || seen[pair.1 as usize].0 == gen_id)
                 {
                     break;
                 }
@@ -421,7 +417,7 @@ impl BpeTrainer {
                 }
                 let (id, existed) = intern_token(&tok, &mut w2id, &mut id2w)?;
                 let (_, pos) = index.pop_certified();
-                (seen_l[pair.0 as usize], seen_r[pair.1 as usize]) = (gen_id, gen_id);
+                (seen[pair.0 as usize].0, seen[pair.1 as usize].1) = (gen_id, gen_id);
                 if existed && seen_reuse.is_empty() {
                     seen_reuse.extend(merges.iter().map(|&(p, _)| p));
                 }
@@ -448,8 +444,9 @@ impl BpeTrainer {
             self.emit_json_progress("Compute merges", merges.len(), self.vocab_size);
         }
         index.retire();
+        drop(w2id);
         self.finalize_progress(&progress, merges.len(), "Compute merges");
-        Ok(self.finish_parts(w2id, id2w, merges))
+        Ok(self.finish_parts(id2w, merges))
     }
 }
 
@@ -486,6 +483,17 @@ impl Trainer for BpeTrainer {
 mod tests {
     use super::*;
     use std::cmp::Reverse;
+
+    impl BpeTrainer {
+        fn train_slice<S: AsRef<str>>(
+            &self,
+            entries: &[(S, u64)],
+            init_wm: Option<u64>,
+        ) -> Result<(Vocab, Merges, Vec<AddedToken>)> {
+            let words = entries.iter().map(|(w, c)| (w.as_ref(), 0, *c)).collect();
+            self.train_words(words, init_wm)
+        }
+    }
 
     #[test]
     fn test_train() {
@@ -848,7 +856,7 @@ mod tests {
                 *syms = next;
             }
         }
-        tr.finish_parts(w2id, id2w, merges)
+        tr.finish_parts(id2w, merges)
     }
 
     #[test]
