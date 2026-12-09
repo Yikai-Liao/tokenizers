@@ -94,6 +94,8 @@ where
         std::array::from_fn(|_| Mutex::new(CountMap::with_hasher(hasher.clone())));
     let flush = |local: &mut CountMap, out: &mut [Vec<(CompactString, u64)>; BITS]| {
         for (w, c) in local.drain() {
+            // Bits 17..22 stay above per-shard bucket masks (`<= 2^17`) while keeping each
+            // shard's final `out.extend` merge localized to a contiguous L2-sized slice.
             out[((hasher.hash_one(w.as_str()) >> 17) as usize) & (BITS - 1)].push((w, c));
         }
         for (sh, b) in shards.iter().zip(out).filter(|(_, b)| !b.is_empty()) {
@@ -381,7 +383,17 @@ impl Corpus {
                 });
             }
             chars.truncate(lim);
+            for t in &trainer.special_tokens {
+                let mut it = t.content.chars();
+                if let (Some(c), None) = (it.next(), it.next()) {
+                    let (m, f) = base_ct.get(c as usize);
+                    if (m & !INIT_ALPHA_BIT) != 0 {
+                        chars.push((c, m, f));
+                    }
+                }
+            }
             chars.sort_unstable_by_key(|&(c, _, _)| c as u32);
+            chars.dedup_by_key(|x| x.0);
         }
         let (w2id, id2w, lookup) = intern_initial_vocab(trainer, pre, suf, &chars)?;
 
@@ -993,8 +1005,9 @@ impl StripeCollector {
                 }
             }
             let sid_tag = (sid as u32) | SPAN_TAG;
-            (tok[p], tok[q], tok[p + 1], tok[after - 1]) =
-                (id | MULTI_TAG, SPAN_TAG, sid_tag, sid_tag);
+            // Clear `q` first: `p + 1` or `after - 1` aliases `q` when `sa == 1` or `sb == 1`.
+            tok[q] = SPAN_TAG;
+            (tok[p], tok[p + 1], tok[after - 1]) = (id | MULTI_TAG, sid_tag, sid_tag);
         }
         for i in 0..self.groups.len() {
             let g = self.groups[i];

@@ -718,6 +718,39 @@ mod tests {
         assert!(actual.0.contains_key("y"));
         assert!(!actual.0.contains_key("z"));
         assert!(!actual.0.contains_key("a"));
+
+        // Single-char special tokens already in `w2id` remain authorized under `limit_alphabet`
+        let sp_plain = BpeTrainer::builder()
+            .vocab_size(3)
+            .min_frequency(1)
+            .show_progress(false)
+            .special_tokens(vec![AddedToken::from("a", true)])
+            .limit_alphabet(1)
+            .build();
+        let sp_entries = [("ab", 1u64), ("bb", 1)];
+        let (v_sp, m_sp, _) = sp_plain.train_slice(&sp_entries, None).unwrap();
+        assert_eq!((v_sp.clone(), m_sp.clone()), {
+            let o = strict_bpe_oracle(&sp_plain, &sp_entries);
+            (o.0, o.1)
+        });
+        assert_eq!(m_sp, vec![("a".to_owned(), "b".to_owned())]);
+        assert!(v_sp.contains_key("ab"));
+
+        let sp_affix = BpeTrainer::builder()
+            .vocab_size(5)
+            .min_frequency(1)
+            .show_progress(false)
+            .special_tokens(vec![AddedToken::from("a", true)])
+            .continuing_subword_prefix("##".into())
+            .limit_alphabet(1)
+            .build();
+        let sp_affix_entries = [("ba", 2u64), ("bb", 3)];
+        let (v_spa, m_spa, _) = sp_affix.train_slice(&sp_affix_entries, None).unwrap();
+        assert_eq!((v_spa.clone(), m_spa.clone()), {
+            let o = strict_bpe_oracle(&sp_affix, &sp_affix_entries);
+            (o.0, o.1)
+        });
+        assert!(v_spa.contains_key("##a"));
     }
 
     // Reference implementation of Sennrich et al. (2016) all-occurrences BPE for differential testing.
@@ -752,8 +785,10 @@ mod tests {
                 e.1 = e.1.saturating_add(*wt);
             }
         }
-        let mut chars: Vec<(char, u8, u64)> =
+        let mut all_chars: Vec<(char, u8, u64)> =
             cmap.into_iter().map(|(c, (m, f))| (c, m, f)).collect();
+        all_chars.sort_unstable_by_key(|&(c, _, _)| c as u32);
+        let mut chars = all_chars.clone();
         if let Some(lim) = tr.limit_alphabet
             && chars.len() > lim
         {
@@ -764,11 +799,15 @@ mod tests {
             chars.truncate(lim);
         }
         chars.sort_unstable_by_key(|&(c, _, _)| c as u32);
-        let kept: AHashSet<char> = chars.iter().map(|&(c, _, _)| c).collect();
         let mut utf8 = [0u8; 4];
         for &(c, _, _) in &chars {
             let _ = intern_token(c.encode_utf8(&mut utf8), &mut w2id, &mut id2w).unwrap();
         }
+        let kept: AHashSet<char> = all_chars
+            .iter()
+            .map(|&(c, _, _)| c)
+            .filter(|c| w2id.contains_key(c.encode_utf8(&mut utf8)))
+            .collect();
         for (r, &is_dec) in dec.iter().enumerate().skip(1) {
             if !is_dec {
                 continue;
@@ -777,8 +816,8 @@ mod tests {
                 if (r & 1) != 0 { pre } else { "" },
                 if (r & 2) != 0 { suf } else { "" },
             );
-            for &(c, mask, _) in &chars {
-                if (mask & (1 << r)) != 0 {
+            for &(c, mask, _) in &all_chars {
+                if kept.contains(&c) && (mask & (1 << r)) != 0 {
                     let tok = format!("{p}{c}{s}");
                     let _ = intern_token(&tok, &mut w2id, &mut id2w).unwrap();
                 }
@@ -992,6 +1031,7 @@ mod tests {
             }
             if seed % 6 == 0 {
                 b = b.special_tokens(vec![
+                    AddedToken::from("b", true),
                     AddedToken::from("ab", true),
                     AddedToken::from("###", true),
                     AddedToken::from("猫a", true),
