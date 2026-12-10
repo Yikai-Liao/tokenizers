@@ -52,9 +52,22 @@ impl Default for BpeTrainerBuilder {
             continuing_subword_prefix: None,
             end_of_word_suffix: None,
             max_token_length: None,
-            words: AHashMap::new(),
+            words: engine::Words::default(),
         })
     }
+}
+
+macro_rules! builder_setters {
+    ($($(#[$m:meta])* $f:ident : $t:ty $(=> $x:ident : $e:expr)?);+ $(;)?) => {$(
+        $(#[$m])*
+        #[must_use]
+        pub fn $f(mut self, v: $t) -> Self {
+            self.0.$f = builder_setters!(@v v $(, $x => $e)?);
+            self
+        }
+    )+};
+    (@v $v:ident) => { $v };
+    (@v $v:ident, $x:ident => $e:expr) => {{ let $x = $v; $e }};
 }
 
 impl BpeTrainerBuilder {
@@ -63,81 +76,32 @@ impl BpeTrainerBuilder {
         Self::default()
     }
 
-    /// Set the expected minimum frequency
-    #[must_use]
-    pub fn min_frequency(mut self, frequency: u64) -> Self {
-        self.0.min_frequency = frequency;
-        self
-    }
-
-    /// Set the vocabulary size
-    #[must_use]
-    pub fn vocab_size(mut self, size: usize) -> Self {
-        self.0.vocab_size = size;
-        self
-    }
-
-    /// Set whether to show progress
-    #[must_use]
-    pub fn show_progress(mut self, show: bool) -> Self {
-        self.0.show_progress = show;
-        self
-    }
-
-    /// Set the progress output format
-    ///
-    /// Controls how progress information is reported during training.
-    /// - `Indicatif` (default): Interactive terminal progress bars
-    /// - `JsonLines`: Machine-readable JSON lines to stderr
-    /// - `Silent`: No progress output
-    #[must_use]
-    pub fn progress_format(mut self, format: ProgressFormat) -> Self {
-        self.0.progress_format = format;
-        self
-    }
-
-    /// Set the special tokens
-    #[must_use]
-    pub fn special_tokens(mut self, tokens: Vec<AddedToken>) -> Self {
-        self.0.special_tokens = tokens;
-        self
-    }
-
-    /// Set whether to limit the alphabet
-    #[must_use]
-    pub fn limit_alphabet(mut self, limit: usize) -> Self {
-        self.0.limit_alphabet = Some(limit);
-        self
-    }
-
-    /// Set the initial alphabet
-    #[must_use]
-    pub fn initial_alphabet(mut self, alphabet: HashSet<char>) -> Self {
-        let mut initial_alphabet = AHashSet::with_capacity(alphabet.len());
-        initial_alphabet.extend(alphabet);
-        self.0.initial_alphabet = initial_alphabet;
-        self
-    }
-
-    /// Set the continuing_subword_prefix
-    #[must_use]
-    pub fn continuing_subword_prefix(mut self, prefix: String) -> Self {
-        self.0.continuing_subword_prefix = Some(prefix);
-        self
-    }
-
-    /// Set the end_of_word_suffix
-    #[must_use]
-    pub fn end_of_word_suffix(mut self, suffix: String) -> Self {
-        self.0.end_of_word_suffix = Some(suffix);
-        self
-    }
-
-    /// Set max_token_length
-    #[must_use]
-    pub fn max_token_length(mut self, max_token_length: Option<usize>) -> Self {
-        self.0.max_token_length = max_token_length;
-        self
+    builder_setters! {
+        /// Set the expected minimum frequency
+        min_frequency: u64;
+        /// Set the vocabulary size
+        vocab_size: usize;
+        /// Set whether to show progress
+        show_progress: bool;
+        /// Set the progress output format
+        ///
+        /// Controls how progress information is reported during training.
+        /// - `Indicatif` (default): Interactive terminal progress bars
+        /// - `JsonLines`: Machine-readable JSON lines to stderr
+        /// - `Silent`: No progress output
+        progress_format: ProgressFormat;
+        /// Set the special tokens
+        special_tokens: Vec<AddedToken>;
+        /// Set whether to limit the alphabet
+        limit_alphabet: usize => v: Some(v);
+        /// Set the initial alphabet
+        initial_alphabet: HashSet<char> => v: v.into_iter().collect();
+        /// Set the continuing_subword_prefix
+        continuing_subword_prefix: String => v: Some(v);
+        /// Set the end_of_word_suffix
+        end_of_word_suffix: String => v: Some(v);
+        /// Set max_token_length
+        max_token_length: Option<usize>;
     }
 
     /// Constructs the final BpeTrainer
@@ -198,7 +162,7 @@ pub struct BpeTrainer {
     /// An optional parameter to limit the max length of any single token
     pub max_token_length: Option<usize>,
 
-    words: AHashMap<CompactString, u64>,
+    words: engine::Words,
 }
 
 impl Default for BpeTrainer {
@@ -215,10 +179,8 @@ pub(super) fn intern_token(
     if let Some(&id) = w2id.get(s) {
         return Ok((id, true));
     }
-    let id = u32::try_from(id2w.len())
-        .ok()
-        .filter(|&x| x < engine::SEP)
-        .ok_or(BpeTrainerError::VocabularyTooLarge)?;
+    let next = u32::try_from(id2w.len()).ok().filter(|&x| x < engine::SEP);
+    let id = next.ok_or(BpeTrainerError::VocabularyTooLarge)?;
     let cs = CompactString::from(s);
     id2w.push(cs.clone());
     w2id.insert(cs, id);
@@ -227,11 +189,10 @@ pub(super) fn intern_token(
 
 impl BpeTrainer {
     pub fn new(min_frequency: u64, vocab_size: usize) -> Self {
-        Self {
-            min_frequency,
-            vocab_size,
-            ..Default::default()
-        }
+        Self::builder()
+            .min_frequency(min_frequency)
+            .vocab_size(vocab_size)
+            .build()
     }
 
     pub fn builder() -> BpeTrainerBuilder {
@@ -244,11 +205,11 @@ impl BpeTrainer {
             return None;
         }
         let p = ProgressBar::new(0);
-        p.set_style(
-            ProgressStyle::default_bar()
-                .template("[{elapsed_precise}] {msg:<30!} {wide_bar} {pos:<9!}/{len:>9!}")
-                .expect("Invalid progress template"),
-        );
+        let t = "[{elapsed_precise}] {msg:<30!} {wide_bar} {pos:<9!}/{len:>9!}";
+        let style = ProgressStyle::default_bar()
+            .template(t)
+            .expect("Invalid progress template");
+        p.set_style(style);
         Some(p)
     }
 
@@ -270,41 +231,25 @@ impl BpeTrainer {
     }
 
     /// Update the progress bar with the new provided length and message
-    pub(super) fn update_progress(
-        &self,
-        p: &Option<ProgressBar>,
-        len: usize,
-        message: &'static str,
-    ) {
+    pub(super) fn update_progress(&self, p: &Option<ProgressBar>, len: usize, msg: &'static str) {
         if let Some(p) = p {
-            p.set_message(message);
+            p.set_message(msg);
             p.set_length(len as u64);
             p.reset();
         }
-        self.emit_json_progress(message, 0, len);
+        self.emit_json_progress(msg, 0, len);
     }
 
-    /// The runtime options a trained model is built with.
-    ///
-    /// The two affixes are the only settings a BPE trainer decides: everything else in
-    /// [`BpeConfig`] describes how to *read* a model (unknown-token handling, dropout,
-    /// caching) and is the reader's business, not the trainer's, so it stays at its default.
-    fn model_options(&self) -> BpeConfig {
-        let mut config = BpeConfig::default();
-        config.continuing_subword_prefix = self.continuing_subword_prefix.clone();
-        config.end_of_word_suffix = self.end_of_word_suffix.clone();
-        config
-    }
-
-    #[inline]
     pub(super) fn format_merge_token(&self, pair: Pair, id2w: &[CompactString]) -> CompactString {
-        let a = id2w[pair.0 as usize].as_str();
-        let mut b = id2w[pair.1 as usize].as_str();
-        if let Some(pre) = &self.continuing_subword_prefix
-            && let Some(rest) = b.strip_prefix(pre)
-        {
-            b = rest;
-        }
+        let (a, mut b) = (
+            id2w[pair.0 as usize].as_str(),
+            id2w[pair.1 as usize].as_str(),
+        );
+        let stripped = self
+            .continuing_subword_prefix
+            .as_deref()
+            .and_then(|p| b.strip_prefix(p));
+        b = stripped.unwrap_or(b);
         let mut out = CompactString::with_capacity(a.len() + b.len());
         out.push_str(a);
         out.push_str(b);
@@ -317,11 +262,11 @@ impl BpeTrainer {
         merges: Vec<(Pair, u32)>,
     ) -> (Vocab, Merges, Vec<AddedToken>) {
         let s = |id: u32| id2w[id as usize].to_string();
-        let merges: Merges = merges.into_iter().map(|(p, _)| (s(p.0), s(p.1))).collect();
+        let merges = merges.into_iter().map(|(p, _)| (s(p.0), s(p.1))).collect();
         let vocab = id2w
             .into_iter()
             .enumerate()
-            .map(|(id, tok)| (tok.into_string(), id as u32))
+            .map(|(i, t)| (t.into_string(), i as u32))
             .collect();
         (vocab, merges, self.special_tokens.clone())
     }
@@ -332,7 +277,7 @@ impl BpeTrainer {
     /// WordPiece pieces, so building a `BPE` first -- merge tables and all -- would be work
     /// thrown away.
     pub fn train_vocab(&self) -> Result<(Vocab, Merges, Vec<AddedToken>)> {
-        self.do_train(&self.words)
+        self.train_words(engine::flatten_words(&self.words.0), None)
     }
 
     /// Runs the training and returns the vocabulary and merge list it produced, plus the special
@@ -344,13 +289,9 @@ impl BpeTrainer {
     /// splitting the two also saves it building merge tables it would throw away.
     pub fn do_train(
         &self,
-        word_counts: &AHashMap<CompactString, u64>,
+        wc: &AHashMap<CompactString, u64>,
     ) -> Result<(Vocab, Merges, Vec<AddedToken>)> {
-        let words = word_counts
-            .iter()
-            .map(|(w, &c)| (w.as_str(), 0, c))
-            .collect();
-        self.train_words(words, None)
+        self.train_words(wc.iter().map(|(w, &c)| (w.as_str(), 0, c)).collect(), None)
     }
 
     fn train_words(
@@ -358,22 +299,11 @@ impl BpeTrainer {
         words: Vec<(&str, u32, u64)>,
         init_wm: Option<u64>,
     ) -> Result<(Vocab, Merges, Vec<AddedToken>)> {
-        let total_words = words.len();
-        let progress = self.setup_progress();
+        let (total_words, progress) = (words.len(), self.setup_progress());
         let (mut w2id, mut id2w, mut corpus) = engine::Corpus::build(self, words, &progress)?;
-        let init_vocab = id2w.len() as u32;
-        let budget = self.vocab_size.saturating_sub(id2w.len());
-
         self.update_progress(&progress, total_words, "Count pairs");
-        let mut index = engine::PairIndex::build(
-            &corpus,
-            init_vocab,
-            budget,
-            self.min_frequency,
-            init_wm,
-            total_words,
-            &progress,
-        )?;
+        let prog = progress.as_ref().map(|p| (total_words, p));
+        let mut index = engine::PairIndex::build(self, &corpus, id2w.len() as u32, init_wm, prog)?;
         self.finalize_progress(&progress, total_words, "Count pairs");
 
         self.update_progress(&progress, self.vocab_size, "Compute merges");
@@ -402,11 +332,10 @@ impl BpeTrainer {
                 let Some((pair, _)) = index.peek_certified() else {
                     break;
                 };
-                if !batch.is_empty()
-                    && (pair.0 == pair.1
-                        || seen[pair.0 as usize].1 == gen_id
-                        || seen[pair.1 as usize].0 == gen_id)
-                {
+                let adj = pair.0 == pair.1
+                    || seen[pair.0 as usize].1 == gen_id
+                    || seen[pair.1 as usize].0 == gen_id;
+                if !batch.is_empty() && adj {
                     break;
                 }
                 let tok = self.format_merge_token(pair, &id2w);
@@ -430,19 +359,18 @@ impl BpeTrainer {
                 }
             }
             if batch.is_empty() {
-                if index.advance_watermark(&corpus)? {
-                    continue;
+                if !index.advance_watermark(&corpus)? {
+                    break;
                 }
-                break;
+            } else {
+                index.apply_rules(&mut corpus, id2w.len(), &batch, collided)?;
+                if let Some(p) = &progress {
+                    p.inc(added);
+                }
+                self.emit_json_progress("Compute merges", merges.len(), self.vocab_size);
             }
-            index.apply_rules(&mut corpus, id2w.len(), &batch, collided)?;
-            if let Some(p) = &progress {
-                p.inc(added);
-            }
-            self.emit_json_progress("Compute merges", merges.len(), self.vocab_size);
         }
-        index.retire();
-        drop(w2id);
+        drop((index, corpus, w2id));
         self.finalize_progress(&progress, merges.len(), "Compute merges");
         Ok(self.finish_parts(id2w, merges))
     }
@@ -454,10 +382,11 @@ impl Trainer for BpeTrainer {
     /// Train a BPE model
     fn train(&self, model: &mut BPE) -> Result<Vec<AddedToken>> {
         let (vocab, merges, special_tokens) = self.train_vocab()?;
-        let mut config = self.model_options();
-        config.vocab = vocab;
-        config.merges = merges;
-        *model = BPE::from_config(config)?;
+        let mut cfg = BpeConfig::default();
+        (cfg.vocab, cfg.merges) = (vocab, merges);
+        cfg.continuing_subword_prefix = self.continuing_subword_prefix.clone();
+        cfg.end_of_word_suffix = self.end_of_word_suffix.clone();
+        *model = BPE::from_config(cfg)?;
         Ok(special_tokens)
     }
 
