@@ -359,7 +359,8 @@ impl BpeTrainer {
                 }
             }
             if batch.is_empty() {
-                if !index.advance_watermark(&corpus)? {
+                let rem = self.vocab_size - w2id.len();
+                if !index.advance_watermark(&corpus, merges.len(), rem)? {
                     break;
                 }
             } else {

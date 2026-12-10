@@ -1,5 +1,5 @@
-//! Safe, deterministic Strict BPE training engine.
-#![forbid(unsafe_code)]
+//! Deterministic Strict BPE training engine.
+#![deny(unsafe_op_in_unsafe_fn)]
 
 use super::{BpeTrainer, BpeTrainerError, intern_token};
 use crate::progress::ProgressBar;
@@ -9,6 +9,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
+use std::mem::MaybeUninit;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use tk_encode::Result;
@@ -30,6 +31,7 @@ pub(super) type Positions = Vec<u32>;
 type CountMap = AHashMap<CompactString, u64>;
 type FlatDelta = (u64, i64, u32, u32, u32);
 type Group = (u32, u32, u32, u64, u64);
+type Span = (u32, u32, u32);
 
 fn feed_hasher() -> RandomState {
     let (a, b) = (0x9e37_79b9_7f4a_7c15, 0x517c_c1b7_2722_0a95);
@@ -71,18 +73,16 @@ impl<'de> Deserialize<'de> for Words {
     }
 }
 
-pub(super) fn flatten_words(words: &[CountMap]) -> Vec<(&str, u32, u64)> {
+pub(super) fn flatten_words<'a>(words: &'a [CountMap]) -> Vec<(&'a str, u32, u64)> {
+    let f = |(w, &c): (&'a CompactString, &'a u64)| (w.as_str(), 0, c);
     if rayon::current_num_threads() <= 1 || words.len() <= 1 {
-        return words
-            .iter()
-            .flatten()
-            .map(|(w, &c)| (w.as_str(), 0, c))
-            .collect();
+        words.iter().flatten().map(f).collect()
+    } else {
+        words
+            .par_iter()
+            .flat_map_iter(|m| m.iter().map(f))
+            .collect()
     }
-    words
-        .par_iter()
-        .flat_map_iter(|m| m.iter().map(|(w, &c)| (w.as_str(), 0, c)))
-        .collect()
 }
 
 pub(super) fn count_feed<I, S, F>(iterator: I, process: &F) -> Result<Words>
@@ -110,19 +110,21 @@ where
     let flush = |out: &mut [Vec<(CompactString, u64)>; BITS]| {
         for try_only in [true, false] {
             for (sh, b) in shards.iter().zip(&mut *out) {
-                if !b.is_empty()
-                    && let Some(mut m) = if try_only {
-                        sh.try_lock().ok()
-                    } else {
-                        Some(sh.lock().unwrap())
-                    }
-                {
-                    if m.is_empty() && b.len() > 8 {
-                        m.reserve(4096);
-                    }
-                    for (cs, c) in b.drain(..) {
-                        *m.entry(cs).or_default() += c;
-                    }
+                if b.is_empty() {
+                    continue;
+                }
+                let Some(mut m) = (if try_only {
+                    sh.try_lock().ok()
+                } else {
+                    Some(sh.lock().unwrap())
+                }) else {
+                    continue;
+                };
+                if m.is_empty() && b.len() > 8 {
+                    m.reserve(4096);
+                }
+                for (cs, c) in b.drain(..) {
+                    *m.entry(cs).or_default() += c;
                 }
             }
         }
@@ -226,12 +228,11 @@ fn span_ok(sum: usize, max_len: usize) -> bool {
 #[inline(always)]
 fn advance_run(runs: &[(u32, u64)], idx: &mut usize, pos: u32) -> (u64, u32) {
     if pos >= runs[*idx + 1].0 {
-        let step = if pos < runs[*idx + 2].0 {
+        *idx += if pos < runs[*idx + 2].0 {
             1
         } else {
             runs[*idx + 1..].partition_point(|&(s, _)| s <= pos)
         };
-        *idx += step;
     }
     (runs[*idx].1, runs[*idx + 1].0)
 }
@@ -247,8 +248,11 @@ impl<T: Copy> PageMap<T> {
         let off = vec![0; max_idx >> PAGE_BITS];
         Self(off, Vec::new(), vec![init; PAGE_LEN], init)
     }
+    #[inline(always)]
     fn get(&self, idx: usize) -> T {
-        self.2[self.0[idx >> PAGE_BITS] as usize + (idx & (PAGE_LEN - 1))]
+        let p = self.0[idx >> PAGE_BITS] as usize;
+        // SAFETY: every page index in `self.0` points to a `PAGE_LEN`-sized block inside `self.2`.
+        unsafe { *self.2.get_unchecked(p + (idx & (PAGE_LEN - 1))) }
     }
     fn entry_mut(&mut self, idx: usize) -> &mut T {
         let p = idx >> PAGE_BITS;
@@ -449,17 +453,19 @@ impl Corpus {
             (w.1, pos) = (pos as u32, next);
         }
         runs.push((u32::MAX, 0));
-        let mut slots = vec![0u32; pos];
-        slots[0] = SEP;
+        let mut slots = Vec::with_capacity(pos);
+        let spare = slots.spare_capacity_mut();
+        spare[0].write(SEP);
         if !words.is_empty() {
             let group = words.len().div_ceil(workers * 4).max(64);
-            let (mut slices, mut rest) = (Vec::new(), &mut slots[1..]);
+            let (mut slices, mut rest) = (Vec::new(), &mut spare[1..pos]);
             for (i, wc) in words.chunks(group).enumerate() {
                 let end = words.get((i + 1) * group).map_or(pos as u32, |x| x.1);
                 let (h, t) = rest.split_at_mut((end - wc[0].1) as usize);
                 slices.push((wc, h));
                 rest = t;
             }
+            assert!(rest.is_empty());
             slices
                 .into_par_iter()
                 .with_max_len(1)
@@ -469,13 +475,19 @@ impl Corpus {
                         for (bi, c) in s.char_indices() {
                             let id = lookup(c, bi, s.len());
                             if id != SEP {
-                                (out[j], j) = (id, j + 1);
+                                out[j].write(id);
+                                j += 1;
                             }
                         }
-                        (out[j], j) = (SEP, j + 1);
+                        out[j].write(SEP);
+                        j += 1;
                     }
+                    assert_eq!(j, out.len());
                 });
         }
+        // SAFETY: `spare[0]` was written and `assert!(rest.is_empty())` plus per-slice
+        // `assert_eq!(j, out.len())` prove every slot in `0..pos` is initialized.
+        unsafe { slots.set_len(pos) };
         drop(words);
         tr.finalize_progress(progress, total_words, "Tokenize words");
         let target = if workers > 1 {
@@ -483,17 +495,7 @@ impl Corpus {
         } else {
             1
         };
-        let mut cuts = vec![0];
-        for k in 1..target {
-            let x =
-                ((pos as u64 * k as u64 / target as u64) as usize).max(*cuts.last().unwrap() + 1);
-            if let Some(p) = slots[x..pos].iter().position(|&v| v == SEP) {
-                cuts.push(x + p);
-            }
-        }
-        if *cuts.last().unwrap() < pos {
-            cuts.push(pos);
-        }
+        let cuts = sep_cuts(&slots, 0, pos, target);
         let max_len = tr.max_token_length.unwrap_or(usize::MAX);
         Ok((
             w2id,
@@ -507,6 +509,24 @@ impl Corpus {
             },
         ))
     }
+}
+
+fn sep_cuts(slots: &[u32], lo: usize, hi: usize, ways: usize) -> Vec<usize> {
+    let (mut cuts, span) = (Vec::with_capacity(ways + 1), (hi - lo) as u64);
+    cuts.push(lo);
+    for k in 1..ways {
+        let x = (lo + (span * k as u64 / ways as u64) as usize).max(*cuts.last().unwrap() + 1);
+        if x < hi
+            && let Some(p) = slots[x..hi].iter().position(|&v| v == SEP)
+            && x + p < hi
+        {
+            cuts.push(x + p);
+        }
+    }
+    if *cuts.last().unwrap() < hi {
+        cuts.push(hi);
+    }
+    cuts
 }
 
 fn pack_pair(a: u32, b: u32) -> u64 {
@@ -538,9 +558,16 @@ fn cm_slots(k: u64, mask: usize) -> (usize, usize, usize) {
 }
 
 #[derive(Default)]
+struct PosArena {
+    buf: Vec<MaybeUninit<u32>>,
+    dead: usize,
+}
+
+#[derive(Default)]
 struct Shard {
     bits: [[u64; 32]; 4],
-    pairs: AHashMap<u64, (AtomicU64, Positions)>,
+    pairs: AHashMap<u64, (AtomicU64, Span)>,
+    pos: PosArena,
     inbox: Vec<FlatDelta>,
     out: Vec<(u64, Reverse<u64>)>,
 }
@@ -600,11 +627,23 @@ impl PairIndex {
         Ok(idx)
     }
 
-    pub(super) fn advance_watermark(&mut self, corpus: &Corpus) -> Result<bool> {
+    pub(super) fn advance_watermark(
+        &mut self,
+        corpus: &Corpus,
+        done: usize,
+        rem: usize,
+    ) -> Result<bool> {
         if self.watermark <= self.floor {
             return Ok(false);
         }
-        self.watermark = (self.watermark >> 3).max(self.floor);
+        let shift = if rem.saturating_mul(4) <= done {
+            1
+        } else if rem <= done {
+            2
+        } else {
+            3
+        };
+        self.watermark = (self.watermark >> shift).max(self.floor);
         self.scan_corpus(corpus, None, None)?;
         Ok(true)
     }
@@ -618,7 +657,9 @@ impl PairIndex {
             }
             self.heap.pop();
             if cur < self.watermark {
-                sh.pairs.remove(&key);
+                if let Some((_, sp)) = sh.pairs.remove(&key) {
+                    sh.pos.free(sp);
+                }
             } else if cur < est {
                 self.heap.push((cur, Reverse(key)));
             }
@@ -628,7 +669,18 @@ impl PairIndex {
 
     pub(super) fn pop_certified(&mut self) -> (Pair, Positions) {
         let (_, Reverse(key)) = self.heap.pop().unwrap();
-        let (_, mut pos) = self.shards[shard_of(key)].pairs.remove(&key).unwrap();
+        let sh = &mut self.shards[shard_of(key)];
+        let (_, sp) = sh.pairs.remove(&key).unwrap();
+        let mut pos = match sp.2 {
+            0 => Vec::new(),
+            1 => vec![sp.0],
+            2 => vec![sp.0, sp.1],
+            _ => {
+                let v = sh.pos.slice(sp).to_vec();
+                sh.pos.free(sp);
+                v
+            }
+        };
         if !pos.is_sorted() {
             pos.sort_unstable();
         }
@@ -644,11 +696,17 @@ impl PairIndex {
     ) -> Result<()> {
         for sh in &mut self.shards {
             if let Some(cid) = only {
-                sh.pairs
-                    .retain(|&k, _| unpack_pair(k).0 != cid && unpack_pair(k).1 != cid);
+                let (alen, dead) = (sh.pos.buf.len(), &mut sh.pos.dead);
+                sh.pairs.retain(|&k, &mut (_, (a, b, l))| {
+                    let keep = unpack_pair(k).0 != cid && unpack_pair(k).1 != cid;
+                    if !keep && l >= 3 && (a + b) as usize != alen {
+                        *dead += b as usize;
+                    }
+                    keep
+                });
             } else {
                 sh.bits = [[0; 32]; 4];
-                sh.pairs.clear();
+                (sh.pairs, sh.pos) = (AHashMap::new(), PosArena::default());
             }
         }
         if only.is_none() {
@@ -687,14 +745,20 @@ impl PairIndex {
                     |l, r, _, wt| {
                         let ((h1, h2, h3), add) =
                             (cm_slots(pack_pair(l, r), cm_mask), wt.min(255) as u8);
-                        if b[h1] < wm_u8 {
-                            b[h1] = b[h1].saturating_add(add);
-                        }
-                        if h2 != h1 && b[h2] < wm_u8 {
-                            b[h2] = b[h2].saturating_add(add);
-                        }
-                        if h3 != h1 && h3 != h2 && b[h3] < wm_u8 {
-                            b[h3] = b[h3].saturating_add(add);
+                        // SAFETY: `cm_slots` masks `h1, h2, h3 <= cm_mask < cm_len == b.len()`.
+                        unsafe {
+                            let v1 = *b.get_unchecked(h1);
+                            if v1 < wm_u8 {
+                                *b.get_unchecked_mut(h1) = v1.saturating_add(add);
+                            }
+                            if h2 != h1 && *b.get_unchecked(h2) < wm_u8 {
+                                let p = b.get_unchecked_mut(h2);
+                                *p = p.saturating_add(add);
+                            }
+                            if h3 != h1 && h3 != h2 && *b.get_unchecked(h3) < wm_u8 {
+                                let p = b.get_unchecked_mut(h3);
+                                *p = p.saturating_add(add);
+                            }
                         }
                         Ok(())
                     },
@@ -715,35 +779,49 @@ impl PairIndex {
                 cm = f;
             }
         }
-        let step_base = if cm.is_empty() { 1 << 18 } else { 1 << 20 };
-        let (min_emit, step0) = if n <= 1 && len <= step_base {
-            (wm, len)
+        let w_step = if n <= 1 {
+            if cm.is_empty() { 1 << 18 } else { 1 << 20 }
+        } else if cm.is_empty() {
+            1 << 22
         } else {
-            (1, step_base)
+            1 << 24
         };
-        self.pool[..n]
-            .par_iter_mut()
-            .enumerate()
-            .with_max_len(1)
-            .try_for_each(|(si, col)| -> Result<()> {
-                let (mut cur, end, mut sub) = (cuts[si], cuts[si + 1], 0u32);
-                let (win_step, mut map) = (((end - cur) >> 9).max(step0), AHashMap::new());
-                while cur < end {
-                    let mut hi = (cur + win_step).min(end);
-                    while hi < end && corpus.slots[hi] != SEP {
-                        hi += 1;
-                    }
-                    col.ord = ((si as u32) << 16) | (sub << 6) | u32::from(col.id);
-                    sub += 1;
+        let (mut w_lo, mut single) = (0usize, false);
+        while w_lo < len {
+            let mut w_hi = (w_lo + w_step).min(len);
+            while w_hi < len && corpus.slots[w_hi] != SEP {
+                w_hi += 1;
+            }
+            if w_lo == 0 && w_hi == len {
+                single = true;
+            }
+            let ways = if n <= 1 || w_hi - w_lo < 65_536 { 1 } else { n };
+            let bds = sep_cuts(&corpus.slots, w_lo, w_hi, ways);
+            let act = bds.len() - 1;
+            let min_emit = if single && act == 1 { wm } else { 1 };
+            self.pool[..act]
+                .par_iter_mut()
+                .enumerate()
+                .with_max_len(1)
+                .try_for_each(|(si, col)| -> Result<()> {
+                    let (cur, end) = (bds[si], bds[si + 1]);
+                    col.ord = ((si as u32) << 16) | u32::from(col.id);
                     col.links.clear();
-                    corpus.scan_live(&corpus.slots[cur..hi], cur, |l, r, pos, wt| {
+                    let mut map = AHashMap::new();
+                    corpus.scan_live(&corpus.slots[cur..end], cur, |l, r, pos, wt| {
                         if only.is_some_and(|cid| l != cid && r != cid) {
                             return Ok(());
                         }
                         let key = pack_pair(l, r);
                         if !cm.is_empty() {
                             let (h1, h2, h3) = cm_slots(key, cm_mask);
-                            if cm[h1] < wm_u8 || cm[h2] < wm_u8 || cm[h3] < wm_u8 {
+                            // SAFETY: `cm_slots` masks `h1, h2, h3 <= cm_mask < cm_len == cm.len()`.
+                            let ok = unsafe {
+                                *cm.get_unchecked(h1) >= wm_u8
+                                    && *cm.get_unchecked(h2) >= wm_u8
+                                    && *cm.get_unchecked(h3) >= wm_u8
+                            };
+                            if !ok {
                                 return Ok(());
                             }
                         }
@@ -760,20 +838,47 @@ impl PairIndex {
                             col.emit_chain(k, c as i64, head, cnt);
                         }
                     }
-                    cur = hi;
-                }
-                col.links = Vec::new();
-                if let Some((tw, p)) = prog.filter(|&(tw, _)| tw > 0) {
-                    let (tw, si, n) = (tw as u64, si as u64, n as u64);
-                    p.inc((tw * (si + 1)) / n - (tw * si) / n);
-                }
-                Ok(())
-            })?;
+                    col.links = Vec::new();
+                    Ok(())
+                })?;
+            let c_wm = if single { wm } else { 1 };
+            self.commit_pool(act, None, (c_wm, single, single && only.is_none()))?;
+            if let Some((tw, p)) = prog.filter(|&(tw, _)| tw > 0) {
+                let (tw, len64) = (tw as u64, len as u64);
+                p.inc((tw * w_hi as u64) / len64 - (tw * w_lo as u64) / len64);
+            }
+            w_lo = w_hi;
+        }
         drop(cm);
-        self.commit_pool(n, None)?;
-        self.pool[..n]
-            .iter_mut()
-            .for_each(|c| c.pos_buf.shrink_to(4096));
+        if !single || only.is_some() {
+            self.shards.par_iter_mut().for_each(|sh| {
+                sh.bits = [[0; 32]; 4];
+                sh.out.clear();
+                let (pos, bits, out) = (&mut sh.pos, &mut sh.bits, &mut sh.out);
+                sh.pairs.retain(|&k, (cnt, sp)| {
+                    let c = *cnt.get_mut();
+                    if c < wm {
+                        pos.free(*sp);
+                        false
+                    } else {
+                        let (bi, bj, m) = shard_bit(k);
+                        bits[bi][bj] |= m;
+                        out.push((c, Reverse(k)));
+                        true
+                    }
+                });
+                if pos.dead > (pos.buf.len() >> 2) && pos.buf.len() > (1 << 16) {
+                    pos.compact(&mut sh.pairs);
+                }
+            });
+            let mut buf = Vec::with_capacity(self.shards.iter().map(|s| s.out.len()).sum());
+            self.shards.iter_mut().for_each(|s| buf.append(&mut s.out));
+            self.heap = BinaryHeap::from(buf);
+        }
+        self.pool[..n].iter_mut().for_each(|c| {
+            c.pos_buf = Vec::new();
+            c.by_shard.iter_mut().for_each(|v| v.shrink_to(64));
+        });
         Ok(())
     }
 
@@ -836,7 +941,7 @@ impl PairIndex {
             it.with_max_len(1)
                 .for_each(|(si, ((b, s), col))| step(si, s, b, col));
         }
-        if self.commit_pool(ways, collided)?
+        if self.commit_pool(ways, collided, (self.watermark, false, true))?
             && let Some(cid) = collided
         {
             self.scan_corpus(corpus, Some(cid), None)?;
@@ -844,7 +949,12 @@ impl PairIndex {
         Ok(())
     }
 
-    fn commit_pool(&mut self, active: usize, collided: Option<u32>) -> Result<bool> {
+    fn commit_pool(
+        &mut self,
+        active: usize,
+        collided: Option<u32>,
+        (wm, exact_new, to_heap): (u64, bool, bool),
+    ) -> Result<bool> {
         let (mut mask, mut total) = (0u64, 0usize);
         for part in &mut self.pool[..active] {
             let mut m = std::mem::take(&mut part.mask);
@@ -864,29 +974,29 @@ impl PairIndex {
         if mask == 0 {
             return Ok(false);
         }
-        let (wm, pool) = (self.watermark, &self.pool[..active]);
+        let (cfg, pool) = ((wm, exact_new, to_heap), &self.pool[..active]);
         let need_refresh = if active > 1 && total >= 1_024 && mask.count_ones() >= 4 {
             self.shards
                 .par_iter_mut()
                 .filter(|sh| !sh.inbox.is_empty())
-                .map(|sh| sh.commit(wm, collided, pool))
+                .map(|sh| sh.commit(cfg, collided, pool))
                 .try_reduce(|| false, |a, b| Ok(a || b))?
         } else {
             (0..BITS)
                 .filter(|&s| (mask & (1 << s)) != 0)
                 .try_fold(false, |r, s| {
-                    Result::Ok(r | self.shards[s].commit(wm, collided, pool)?)
+                    Result::Ok(r | self.shards[s].commit(cfg, collided, pool)?)
                 })?
         };
-        if self.heap.is_empty() {
-            let mut buf = Vec::with_capacity(self.shards.iter().map(|s| s.out.len()).sum());
-            self.shards.iter_mut().for_each(|s| buf.append(&mut s.out));
-            self.heap = BinaryHeap::from(buf);
-        } else {
-            while mask != 0 {
-                let s = mask.trailing_zeros() as usize;
-                mask &= mask - 1;
-                self.heap.extend(self.shards[s].out.drain(..));
+        if to_heap {
+            if self.heap.is_empty() {
+                let mut buf = Vec::with_capacity(self.shards.iter().map(|s| s.out.len()).sum());
+                self.shards.iter_mut().for_each(|s| buf.append(&mut s.out));
+                self.heap = BinaryHeap::from(buf);
+            } else {
+                self.shards
+                    .iter_mut()
+                    .for_each(|s| self.heap.extend(s.out.drain(..)));
             }
         }
         self.pool[..active]
@@ -926,13 +1036,16 @@ impl StripeCollector {
         if len == 1 {
             return self.push_delta(key, diff, self.links[head as usize].0, 1);
         }
-        let (off, mut dst) = (self.pos_buf.len(), self.pos_buf.len() + len as usize);
-        self.pos_buf.resize(dst, 0);
-        while head != u32::MAX {
-            dst -= 1;
+        let (off, n) = (self.pos_buf.len(), len as usize);
+        self.pos_buf.reserve(n);
+        let (out, mut i) = (&mut self.pos_buf.spare_capacity_mut()[..n], n);
+        while i > 0 {
+            i -= 1;
             let (p, next) = self.links[head as usize];
-            (self.pos_buf[dst], head) = (p, next);
+            (out[i], head) = (MaybeUninit::new(p), next);
         }
+        // SAFETY: all `n` slots in `out[..n]` were written by the `while i > 0` loop.
+        unsafe { self.pos_buf.set_len(off + n) };
         self.push_delta(key, diff, off as u32, len);
     }
     #[inline(always)]
@@ -1034,8 +1147,146 @@ impl StripeCollector {
     }
 }
 
+impl PosArena {
+    fn free(&mut self, (a, b, l): Span) {
+        if l >= 3 {
+            if (a + b) as usize == self.buf.len() {
+                self.buf.truncate(a as usize);
+            } else {
+                self.dead += b as usize;
+            }
+        }
+    }
+
+    fn slice(&self, (a, _, l): Span) -> &[u32] {
+        let sub = &self.buf[a as usize..a as usize + l as usize];
+        // SAFETY: the leading `l` elements of every `l >= 3` span were initialized on write.
+        unsafe { std::slice::from_raw_parts(sub.as_ptr().cast(), sub.len()) }
+    }
+
+    fn alloc(&mut self, cap: usize) -> Result<u32> {
+        let end = self.buf.len().checked_add(cap);
+        let off = end
+            .filter(|&e| e <= u32::MAX as usize)
+            .map(|_| self.buf.len() as u32)
+            .ok_or(BpeTrainerError::CorpusTooLarge)?;
+        self.buf.reserve(cap);
+        // SAFETY: `MaybeUninit<u32>` permits uninitialized elements up to `capacity()`.
+        unsafe { self.buf.set_len(off as usize + cap) };
+        Ok(off)
+    }
+
+    fn write_deltas(dst: &mut [MaybeUninit<u32>], slice: &[FlatDelta], pool: &[StripeCollector]) {
+        let mut w = 0;
+        for &(_, _, off, len, ord) in slice {
+            if len == 1 {
+                dst[w].write(off);
+                w += 1;
+            } else if len > 1 {
+                let (o, l) = (off as usize, len as usize);
+                let src = &pool[(ord & 63) as usize].pos_buf[o..o + l];
+                // SAFETY: `&[u32]` and `&[MaybeUninit<u32>]` share identical layout.
+                let raw = unsafe { std::slice::from_raw_parts(src.as_ptr().cast(), l) };
+                dst[w..w + l].copy_from_slice(raw);
+                w += l;
+            }
+        }
+        debug_assert_eq!(w, dst.len());
+    }
+
+    fn extend(
+        &mut self,
+        sp: &mut Span,
+        slice: &[FlatDelta],
+        add: usize,
+        exact: bool,
+        pool: &[StripeCollector],
+    ) -> Result<()> {
+        let old = sp.2 as usize;
+        let new_l = old
+            .checked_add(add)
+            .filter(|&n| n <= u32::MAX as usize)
+            .ok_or(BpeTrainerError::CorpusTooLarge)?;
+        if new_l <= 2 {
+            let mut tmp = [MaybeUninit::new(0u32); 2];
+            Self::write_deltas(&mut tmp[..add], slice, pool);
+            // SAFETY: `tmp` was initialized to `0u32` above.
+            let (p0, p1) = unsafe { (tmp[0].assume_init(), tmp[1].assume_init()) };
+            *sp = if old == 0 {
+                (p0, p1, new_l as u32)
+            } else {
+                (sp.0, p0, 2)
+            };
+            return Ok(());
+        }
+        if old >= 3 && new_l <= sp.1 as usize {
+            let w = sp.0 as usize + old;
+            Self::write_deltas(&mut self.buf[w..w + add], slice, pool);
+            sp.2 = new_l as u32;
+            return Ok(());
+        }
+        let cap = if exact {
+            new_l
+        } else {
+            new_l
+                .checked_next_power_of_two()
+                .unwrap_or(u32::MAX as usize)
+                .min(u32::MAX as usize)
+        };
+        if old >= 3 && (sp.0 + sp.1) as usize == self.buf.len() {
+            let base = sp.0 as usize;
+            self.buf.truncate(base + old);
+            self.alloc(cap - old)?;
+            Self::write_deltas(&mut self.buf[base + old..base + new_l], slice, pool);
+            *sp = (sp.0, cap as u32, new_l as u32);
+            return Ok(());
+        }
+        let dst = self.alloc(cap)? as usize;
+        if old == 1 {
+            self.buf[dst].write(sp.0);
+        } else if old == 2 {
+            self.buf[dst].write(sp.0);
+            self.buf[dst + 1].write(sp.1);
+        } else if old >= 3 {
+            let src = sp.0 as usize;
+            self.buf.copy_within(src..src + old, dst);
+            self.dead += sp.1 as usize;
+        }
+        Self::write_deltas(&mut self.buf[dst + old..dst + new_l], slice, pool);
+        *sp = (dst as u32, cap as u32, new_l as u32);
+        Ok(())
+    }
+
+    fn compact(&mut self, pairs: &mut AHashMap<u64, (AtomicU64, Span)>) {
+        let mut ord: Vec<(u32, u64)> = pairs
+            .iter()
+            .filter(|(_, (_, s))| s.2 >= 3)
+            .map(|(&k, &(_, s))| (s.0, k))
+            .collect();
+        ord.sort_unstable_by_key(|x| x.0);
+        let mut w = 0usize;
+        for (_, k) in ord {
+            let sp = &mut pairs.get_mut(&k).unwrap().1;
+            let (o, l) = (sp.0 as usize, sp.2 as usize);
+            if o != w {
+                self.buf.copy_within(o..o + l, w);
+            }
+            *sp = (w as u32, sp.2, sp.2);
+            w += l;
+        }
+        self.buf.truncate(w);
+        self.buf.shrink_to_fit();
+        self.dead = 0;
+    }
+}
+
 impl Shard {
-    fn commit(&mut self, wm: u64, collided: Option<u32>, pool: &[StripeCollector]) -> Result<bool> {
+    fn commit(
+        &mut self,
+        (wm, exact_new, to_heap): (u64, bool, bool),
+        collided: Option<u32>,
+        pool: &[StripeCollector],
+    ) -> Result<bool> {
         self.out.clear();
         let n = self.inbox.len();
         if n == 0 {
@@ -1044,16 +1295,6 @@ impl Shard {
         if n > 1 {
             self.inbox.sort_unstable_by_key(|d| (d.0, d.4));
         }
-        let extend_pos = |dst: &mut Positions, slice: &[FlatDelta]| {
-            for &(_, _, off, len, ord) in slice {
-                if len == 1 {
-                    dst.push(off);
-                } else if len > 1 {
-                    let o = off as usize;
-                    dst.extend_from_slice(&pool[(ord & 63) as usize].pos_buf[o..o + len as usize]);
-                }
-            }
-        };
         let to_u64 = |v: i128| {
             i64::try_from(v)
                 .map(|x| x as u64)
@@ -1068,19 +1309,20 @@ impl Shard {
                 add_len += self.inbox[i].3 as usize;
                 i += 1;
             }
-            if let Some((cnt, old_pos)) = self.pairs.get_mut(&key) {
+            if let Some((cnt, old_sp)) = self.pairs.get_mut(&key) {
                 let prev = *cnt.get_mut();
                 let next = i128::from(prev) + signed;
                 if next < i128::from(wm) {
-                    self.pairs.remove(&key);
+                    let (_, sp) = self.pairs.remove(&key).unwrap();
+                    self.pos.free(sp);
                 } else {
                     let total = to_u64(next)?;
                     *cnt.get_mut() = total;
                     if add_len > 0 {
-                        old_pos.reserve(add_len);
-                        extend_pos(old_pos, &self.inbox[start..i]);
+                        self.pos
+                            .extend(old_sp, &self.inbox[start..i], add_len, false, pool)?;
                     }
-                    if total > prev {
+                    if to_heap && total > prev {
                         self.out.push((total, Reverse(key)));
                     }
                 }
@@ -1090,16 +1332,26 @@ impl Shard {
                     need_refresh = true;
                 }
                 if signed >= i128::from(wm) && add_len > 0 {
-                    let (total, mut pos) = (to_u64(signed)?, Vec::with_capacity(add_len));
-                    extend_pos(&mut pos, &self.inbox[start..i]);
-                    let (bi, bj, bmask) = shard_bit(key);
-                    self.bits[bi][bj] |= bmask;
-                    self.pairs.insert(key, (AtomicU64::new(total), pos));
-                    self.out.push((total, Reverse(key)));
+                    let (total, mut sp) = (to_u64(signed)?, (0, 0, 0));
+                    self.pos
+                        .extend(&mut sp, &self.inbox[start..i], add_len, exact_new, pool)?;
+                    if to_heap {
+                        let (bi, bj, bmask) = shard_bit(key);
+                        self.bits[bi][bj] |= bmask;
+                        self.out.push((total, Reverse(key)));
+                    }
+                    self.pairs.insert(key, (AtomicU64::new(total), sp));
                 }
             }
         }
-        self.inbox.clear();
+        if self.inbox.capacity() > 1024 {
+            self.inbox = Vec::new();
+        } else {
+            self.inbox.clear();
+        }
+        if self.pos.dead > (self.pos.buf.len() >> 1) && self.pos.buf.len() > (1 << 16) {
+            self.pos.compact(&mut self.pairs);
+        }
         Ok(need_refresh)
     }
 }
