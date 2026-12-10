@@ -5,19 +5,16 @@ pub mod parity_trainer;
 mod word;
 #[cfg(feature = "parity-aware-bpe")]
 pub use parity_trainer::{ParityBpeTrainer, ParityBpeTrainerBuilder, ParityVariant};
-// Imported at module scope so `parity_trainer.rs` can resolve `super::{WithFirstLastIterator, Word}`.
 #[cfg(feature = "parity-aware-bpe")]
-use word::{WithFirstLastIterator, Word};
+use {tk_encode::models::bpe::Pair, word::WithFirstLastIterator, word::Word};
 
-use crate::Trainer;
-use crate::progress::{ProgressBar, ProgressFormat, ProgressStyle};
+use crate::{Trainer, progress::ProgressFormat};
 use ahash::{AHashMap, AHashSet};
 use compact_str::CompactString;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use tk_encode::Result;
-use tk_encode::models::bpe::{BPE, BpeConfig, Merges, Pair, Vocab};
-use tk_encode::vocab::bucket_added_vocabulary::AddedToken;
+use tk_encode::models::bpe::{BPE, BpeConfig, Merges, Vocab};
+use tk_encode::{Result, vocab::bucket_added_vocabulary::AddedToken};
 
 /// Errors that can occur while training a [`BPE`] model with [`BpeTrainer`].
 #[derive(thiserror::Error, Debug, PartialEq, Eq)]
@@ -34,14 +31,100 @@ pub enum BpeTrainerError {
     PairCountOverflow,
 }
 
-/// A `BpeTrainerBuilder` can be used to create a `BpeTrainer` with a custom
-/// configuration.
-#[derive(Debug, Clone)]
+/// Builder for configuring and constructing a [`BpeTrainer`].
+#[derive(Debug, Clone, Default)]
 pub struct BpeTrainerBuilder(BpeTrainer);
 
-impl Default for BpeTrainerBuilder {
+macro_rules! setters {
+    ($($(#[$m:meta])* $f:ident : $t:ty $(=> $v:ident : $e:expr)?);+ $(;)?) => {
+        /// Constructs a new `BpeTrainerBuilder` with default settings.
+        pub fn new() -> Self { Self::default() }
+        /// Consumes the builder and returns the configured [`BpeTrainer`].
+        pub fn build(self) -> BpeTrainer { self.0 }
+        $($(#[$m])* #[must_use] pub fn $f(mut self, v: $t) -> Self { self.0.$f = setters!(@v v $(, $v => $e)?); self })+
+    };
+    (@v $v:ident) => { $v };
+    (@v $v:ident, $x:ident => $e:expr) => {{ let $x = $v; $e }};
+}
+
+impl BpeTrainerBuilder {
+    setters! {
+        /// Set the minimum frequency a pair must reach to be merged.
+        min_frequency: u64;
+        /// Set the target vocabulary size (including initial alphabet and special tokens).
+        vocab_size: usize;
+        /// Set whether to display progress during training.
+        show_progress: bool;
+        /// Set the progress reporting format (`Indicatif`, `JsonLines`, or `Silent`).
+        progress_format: ProgressFormat;
+        /// Set special tokens inserted at the start of the vocabulary.
+        special_tokens: Vec<AddedToken>;
+        /// Set an optional upper bound on merged token length.
+        max_token_length: Option<usize>;
+        /// Cap the number of initial base characters kept before merges begin.
+        limit_alphabet: usize => v: Some(v);
+        /// Guarantee inclusion of a set of characters regardless of corpus frequency.
+        initial_alphabet: HashSet<char> => v: v.into_iter().collect();
+        /// Set the prefix prepended to continuing (non-initial) subwords.
+        continuing_subword_prefix: String => v: Some(v);
+        /// Set the suffix appended to word-final subwords.
+        end_of_word_suffix: String => v: Some(v);
+    }
+}
+
+/// In charge of training a [`BPE`] model with deterministic greedy merge semantics.
+///
+/// At every step the most frequent adjacent symbol pair `>= min_frequency` is merged, breaking
+/// frequency ties by smallest `(left_id, right_id)` token ID order. Output `(Vocab, Merges)` is
+/// bit-identical across thread counts.
+///
+/// # Examples
+///
+/// ```
+/// use tk_encode::models::bpe::{BPE, BpeConfig};
+/// use tk_train::{BpeTrainer, Trainer};
+///
+/// let sequences = vec!["Hello", "World"];
+/// let mut trainer = BpeTrainer::default();
+/// trainer.show_progress = false;
+/// trainer.feed(sequences.iter(), |s| Ok(vec![s.to_owned()])).unwrap();
+/// let (vocab, merges, _special_tokens) = trainer.train_vocab().unwrap();
+/// let mut config = BpeConfig::default();
+/// config.vocab = vocab;
+/// config.merges = merges;
+/// let _model = BPE::from_config(config).unwrap();
+/// ```
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Eq)]
+pub struct BpeTrainer {
+    /// Minimum frequency a pair must have to produce a merge operation.
+    pub min_frequency: u64,
+    /// Target vocabulary size.
+    pub vocab_size: usize,
+    /// Whether to show progress while training.
+    pub show_progress: bool,
+    /// Output format for training progress updates.
+    #[serde(skip)]
+    pub progress_format: ProgressFormat,
+    /// Special tokens registered at the beginning of the vocabulary.
+    #[serde(with = "crate::added_token_serde")]
+    pub special_tokens: Vec<AddedToken>,
+    /// Optional cap on the number of base characters kept before computing merges.
+    pub limit_alphabet: Option<usize>,
+    /// Characters unconditionally included in the initial alphabet.
+    pub initial_alphabet: AHashSet<char>,
+    /// Optional prefix attached to non-initial subword units.
+    pub continuing_subword_prefix: Option<String>,
+    /// Optional suffix attached to word-final subword units.
+    pub end_of_word_suffix: Option<String>,
+    /// Optional cap on the span length of merged tokens.
+    pub max_token_length: Option<usize>,
+    words: engine::Words,
+}
+
+impl Default for BpeTrainer {
     fn default() -> Self {
-        Self(BpeTrainer {
+        Self {
             min_frequency: 0,
             vocab_size: 30000,
             show_progress: true,
@@ -53,373 +136,108 @@ impl Default for BpeTrainerBuilder {
             end_of_word_suffix: None,
             max_token_length: None,
             words: engine::Words::default(),
-        })
-    }
-}
-
-macro_rules! builder_setters {
-    ($($(#[$m:meta])* $f:ident : $t:ty $(=> $x:ident : $e:expr)?);+ $(;)?) => {$(
-        $(#[$m])*
-        #[must_use]
-        pub fn $f(mut self, v: $t) -> Self {
-            self.0.$f = builder_setters!(@v v $(, $x => $e)?);
-            self
         }
-    )+};
-    (@v $v:ident) => { $v };
-    (@v $v:ident, $x:ident => $e:expr) => {{ let $x = $v; $e }};
-}
-
-impl BpeTrainerBuilder {
-    /// Constructs a new `BpeTrainerBuilder`
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    builder_setters! {
-        /// Set the expected minimum frequency
-        min_frequency: u64;
-        /// Set the vocabulary size
-        vocab_size: usize;
-        /// Set whether to show progress
-        show_progress: bool;
-        /// Set the progress output format
-        ///
-        /// Controls how progress information is reported during training.
-        /// - `Indicatif` (default): Interactive terminal progress bars
-        /// - `JsonLines`: Machine-readable JSON lines to stderr
-        /// - `Silent`: No progress output
-        progress_format: ProgressFormat;
-        /// Set the special tokens
-        special_tokens: Vec<AddedToken>;
-        /// Set whether to limit the alphabet
-        limit_alphabet: usize => v: Some(v);
-        /// Set the initial alphabet
-        initial_alphabet: HashSet<char> => v: v.into_iter().collect();
-        /// Set the continuing_subword_prefix
-        continuing_subword_prefix: String => v: Some(v);
-        /// Set the end_of_word_suffix
-        end_of_word_suffix: String => v: Some(v);
-        /// Set max_token_length
-        max_token_length: Option<usize>;
-    }
-
-    /// Constructs the final BpeTrainer
-    pub fn build(self) -> BpeTrainer {
-        self.0
     }
 }
 
-/// In charge of training a `BPE` model
-///
-/// # Examples
-///
-/// ```
-/// use tk_encode::models::bpe::{BPE, BpeConfig};
-/// use tk_train::{BpeTrainer, Trainer};
-///
-/// let sequences = vec!["Hello", "World"];
-///
-/// let mut trainer = BpeTrainer::default();
-/// trainer.show_progress = false;
-/// trainer.feed(sequences.iter(), |s| Ok(vec![s.to_owned()])).unwrap();
-///
-/// // `BPE` has no empty state to train *into* -- it only exists once there is a
-/// // vocabulary and a merge list -- so take the parts and build it.
-/// let (vocab, merges, _special_tokens) = trainer.train_vocab().unwrap();
-/// let mut config = BpeConfig::default();
-/// config.vocab = vocab;
-/// config.merges = merges;
-/// let _model = BPE::from_config(config).unwrap();
-/// ```
-#[non_exhaustive]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Eq)]
-pub struct BpeTrainer {
-    /// The minimum frequency a pair must have to produce a merge operation
-    pub min_frequency: u64,
-    /// The target vocabulary size
-    pub vocab_size: usize,
-    /// Whether to show progress while training
-    pub show_progress: bool,
-    /// Progress output format (Indicatif, JsonLines, or Silent)
-    ///
-    /// Skipped when (de)serializing, and read back as its `Default`: it only decides how progress
-    /// is displayed.
-    #[serde(skip)]
-    pub progress_format: ProgressFormat,
-    /// A list of special tokens that the model should know of
-    #[serde(with = "crate::added_token_serde")]
-    pub special_tokens: Vec<AddedToken>,
-    /// Whether to limit the number of initial tokens that can be kept before computing merges
-    pub limit_alphabet: Option<usize>,
-    /// The initial alphabet we want absolutely to include. This allows to cover
-    /// some characters that are not necessarily in the training set
-    pub initial_alphabet: AHashSet<char>,
-    /// An optional prefix to use on any subword that exist only behind another one
-    pub continuing_subword_prefix: Option<String>,
-    /// An optional suffix to characterize and end-of-word subword
-    pub end_of_word_suffix: Option<String>,
-    /// An optional parameter to limit the max length of any single token
-    pub max_token_length: Option<usize>,
-
-    words: engine::Words,
-}
-
-impl Default for BpeTrainer {
-    fn default() -> Self {
-        Self::builder().build()
-    }
-}
-
-pub(super) fn intern_token(
-    s: &str,
-    w2id: &mut AHashMap<CompactString, u32>,
-    id2w: &mut Vec<CompactString>,
-) -> Result<(u32, bool)> {
-    if let Some(&id) = w2id.get(s) {
-        return Ok((id, true));
-    }
-    let next = u32::try_from(id2w.len()).ok().filter(|&x| x < engine::SEP);
-    let id = next.ok_or(BpeTrainerError::VocabularyTooLarge)?;
-    let cs = CompactString::from(s);
-    id2w.push(cs.clone());
-    w2id.insert(cs, id);
-    Ok((id, false))
-}
+pub(super) type TrainOut = (Vocab, Merges, Vec<AddedToken>);
 
 impl BpeTrainer {
     pub fn new(min_frequency: u64, vocab_size: usize) -> Self {
-        Self::builder()
-            .min_frequency(min_frequency)
-            .vocab_size(vocab_size)
-            .build()
+        Self {
+            min_frequency,
+            vocab_size,
+            ..Self::default()
+        }
     }
-
     pub fn builder() -> BpeTrainerBuilder {
         BpeTrainerBuilder::new()
     }
-
-    /// Setup a progress bar if asked to show progress (only for Indicatif format)
-    fn setup_progress(&self) -> Option<ProgressBar> {
-        if !self.show_progress || self.progress_format != ProgressFormat::Indicatif {
-            return None;
-        }
-        let p = ProgressBar::new(0);
-        let t = "[{elapsed_precise}] {msg:<30!} {wide_bar} {pos:<9!}/{len:>9!}";
-        let style = ProgressStyle::default_bar()
-            .template(t)
-            .expect("Invalid progress template");
-        p.set_style(style);
-        Some(p)
+    /// Train `(Vocab, Merges, special_tokens)` from the words collected by [`Trainer::feed`].
+    pub fn train_vocab(&self) -> Result<TrainOut> {
+        engine::train(self, &self.words, None)
     }
-
-    /// Emit JSON progress line to stderr (for JsonLines format)
-    fn emit_json_progress(&self, stage: &str, current: usize, total: usize) {
-        if self.progress_format == ProgressFormat::JsonLines {
-            eprintln!(r#"{{"stage":"{stage}","current":{current},"total":{total}}}"#);
-        }
-    }
-
-    /// Set the progress bar in the finish state
-    pub(super) fn finalize_progress(&self, p: &Option<ProgressBar>, final_len: usize, stage: &str) {
-        if let Some(p) = p {
-            p.set_length(final_len as u64);
-            p.finish();
-            println!();
-        }
-        self.emit_json_progress(stage, final_len, final_len);
-    }
-
-    /// Update the progress bar with the new provided length and message
-    pub(super) fn update_progress(&self, p: &Option<ProgressBar>, len: usize, msg: &'static str) {
-        if let Some(p) = p {
-            p.set_message(msg);
-            p.set_length(len as u64);
-            p.reset();
-        }
-        self.emit_json_progress(msg, 0, len);
-    }
-
-    pub(super) fn format_merge_token(&self, pair: Pair, id2w: &[CompactString]) -> CompactString {
-        let (a, mut b) = (
-            id2w[pair.0 as usize].as_str(),
-            id2w[pair.1 as usize].as_str(),
-        );
-        let stripped = self
-            .continuing_subword_prefix
-            .as_deref()
-            .and_then(|p| b.strip_prefix(p));
-        b = stripped.unwrap_or(b);
-        let mut out = CompactString::with_capacity(a.len() + b.len());
-        out.push_str(a);
-        out.push_str(b);
-        out
-    }
-
-    pub(super) fn finish_parts(
-        &self,
-        id2w: Vec<CompactString>,
-        merges: Vec<(Pair, u32)>,
-    ) -> (Vocab, Merges, Vec<AddedToken>) {
-        let s = |id: u32| id2w[id as usize].to_string();
-        let merges = merges.into_iter().map(|(p, _)| (s(p.0), s(p.1))).collect();
-        let vocab = id2w
-            .into_iter()
-            .enumerate()
-            .map(|(i, t)| (t.into_string(), i as u32))
-            .collect();
-        (vocab, merges, self.special_tokens.clone())
-    }
-
-    /// Train and hand back the raw parts, for a caller that wants them rather than a built model.
-    ///
-    /// The WordPiece trainer is the one caller: it trains a BPE and reinterprets the vocabulary as
-    /// WordPiece pieces, so building a `BPE` first -- merge tables and all -- would be work
-    /// thrown away.
-    pub fn train_vocab(&self) -> Result<(Vocab, Merges, Vec<AddedToken>)> {
-        self.train_words(engine::flatten_words(&self.words.0), None)
-    }
-
-    /// Runs the training and returns the vocabulary and merge list it produced, plus the special
-    /// tokens the caller has to add alongside them.
-    ///
-    /// It hands back `(Vocab, Merges)` rather than filling in a model because that pair *is* what a
-    /// `tokenizer.json` stores, and `BPE` can only be built from it -- see
-    /// [`BPE::from_config`]. The WordPiece trainer wants the vocabulary alone, so
-    /// splitting the two also saves it building merge tables it would throw away.
-    pub fn do_train(
-        &self,
-        wc: &AHashMap<CompactString, u64>,
-    ) -> Result<(Vocab, Merges, Vec<AddedToken>)> {
-        self.train_words(wc.iter().map(|(w, &c)| (w.as_str(), 0, c)).collect(), None)
-    }
-
-    fn train_words(
-        &self,
-        words: Vec<(&str, u32, u64)>,
-        init_wm: Option<u64>,
-    ) -> Result<(Vocab, Merges, Vec<AddedToken>)> {
-        let (total_words, progress) = (words.len(), self.setup_progress());
-        let (mut w2id, mut id2w, mut corpus) = engine::Corpus::build(self, words, &progress)?;
-        self.update_progress(&progress, total_words, "Count pairs");
-        let prog = progress.as_ref().map(|p| (total_words, p));
-        let mut index = engine::PairIndex::build(self, &corpus, id2w.len() as u32, init_wm, prog)?;
-        self.finalize_progress(&progress, total_words, "Count pairs");
-
-        self.update_progress(&progress, self.vocab_size, "Compute merges");
-        let (mut merges, mut batch, mut seen_reuse) = (Vec::new(), Vec::new(), AHashSet::new());
-        let (mut seen, mut gen_id) = (Vec::<(u32, u32)>::new(), 0u32);
-        // Group consecutive merges into a prefix-commuting batch when they are pairwise
-        // non-interfering in exact sequential BPE order:
-        // 1. Self-overlapping pairs (`a == b`, e.g. `###`) alter parity counts and run solo.
-        // 2. Boundary-adjacent pairs (`seen[a].1 == gen_id` or `seen[b].0 == gen_id`, e.g. `AB`
-        //    followed by `BC` in `ABC`) compete for shared tokens and terminate the batch.
-        // 3. String collisions with an existing token ID (`existed`) may boost a live token's
-        //    pair counts immediately and therefore close (or stay out of) a multi-rule batch.
-        // Note: no newly born pair `(u, id)` from `(a, b) -> id` can preempt a subsequent
-        // batched pair `(c, d)`, because every `u a b` occurrence already contributed to `(u, a)`
-        // with at least `count(u, id)` and shorter span; if `(u, id)` would outrank `(c, d)`,
-        // `(u, a)` already preceded `(c, d)` in queue order and tripped `seen[a].0 == gen_id`.
-        while w2id.len() < self.vocab_size {
-            batch.clear();
-            gen_id = gen_id.wrapping_add(1).max(1);
-            if gen_id == 1 {
-                seen.fill((0, 0));
-            }
-            seen.resize(id2w.len(), (0, 0));
-            let (mut collided, mut added) = (None, 0u64);
-            while w2id.len() < self.vocab_size {
-                let Some((pair, _)) = index.peek_certified() else {
-                    break;
-                };
-                let adj = pair.0 == pair.1
-                    || seen[pair.0 as usize].1 == gen_id
-                    || seen[pair.1 as usize].0 == gen_id;
-                if !batch.is_empty() && adj {
-                    break;
-                }
-                let tok = self.format_merge_token(pair, &id2w);
-                if !batch.is_empty() && w2id.contains_key(tok.as_str()) {
-                    break;
-                }
-                let (id, existed) = intern_token(&tok, &mut w2id, &mut id2w)?;
-                let (_, pos) = index.pop_certified();
-                (seen[pair.0 as usize].0, seen[pair.1 as usize].1) = (gen_id, gen_id);
-                if existed && seen_reuse.is_empty() {
-                    seen_reuse.extend(merges.iter().map(|&(p, _)| p));
-                }
-                if seen_reuse.is_empty() || seen_reuse.insert(pair) {
-                    merges.push((pair, id));
-                    added += 1;
-                }
-                batch.push((pair, id, pos));
-                if pair.0 == pair.1 || existed {
-                    collided = existed.then_some(id);
-                    break;
-                }
-            }
-            if batch.is_empty() {
-                let rem = self.vocab_size - w2id.len();
-                if !index.advance_watermark(&corpus, merges.len(), rem)? {
-                    break;
-                }
-            } else {
-                index.apply_rules(&mut corpus, id2w.len(), &batch, collided)?;
-                if let Some(p) = &progress {
-                    p.inc(added);
-                }
-                self.emit_json_progress("Compute merges", merges.len(), self.vocab_size);
-            }
-        }
-        drop((index, corpus, w2id));
-        self.finalize_progress(&progress, merges.len(), "Compute merges");
-        Ok(self.finish_parts(id2w, merges))
+    /// Train `(Vocab, Merges, special_tokens)` directly from pre-aggregated word counts.
+    pub fn do_train(&self, wc: &AHashMap<CompactString, u64>) -> Result<TrainOut> {
+        engine::train_map(self, wc)
     }
 }
 
 impl Trainer for BpeTrainer {
     type Model = BPE;
 
-    /// Train a BPE model
     fn train(&self, model: &mut BPE) -> Result<Vec<AddedToken>> {
-        let (vocab, merges, special_tokens) = self.train_vocab()?;
-        let mut cfg = BpeConfig::default();
-        (cfg.vocab, cfg.merges) = (vocab, merges);
-        cfg.continuing_subword_prefix = self.continuing_subword_prefix.clone();
-        cfg.end_of_word_suffix = self.end_of_word_suffix.clone();
-        *model = BPE::from_config(cfg)?;
-        Ok(special_tokens)
+        let ((vocab, merges, special), mut c) = (self.train_vocab()?, BpeConfig::default());
+        (c.vocab, c.merges) = (vocab, merges);
+        c.continuing_subword_prefix
+            .clone_from(&self.continuing_subword_prefix);
+        c.end_of_word_suffix.clone_from(&self.end_of_word_suffix);
+        *model = BPE::from_config(c)?;
+        Ok(special)
     }
 
-    /// Whether we should show progress
     fn should_show_progress(&self) -> bool {
         self.show_progress
     }
 
-    fn feed<I, S, F>(&mut self, iterator: I, process: F) -> Result<()>
+    fn feed<I, S: AsRef<str> + Send, F>(&mut self, it: I, f: F) -> Result<()>
     where
         I: Iterator<Item = S> + Send,
-        S: AsRef<str> + Send,
         F: Fn(&str) -> Result<Vec<String>> + Sync,
     {
-        self.words = engine::count_feed(iterator, &process)?;
-        Ok(())
+        engine::count_feed(it, &f).map(|w| self.words = w)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::engine::intern_token;
     use super::*;
     use std::cmp::Reverse;
+    use tk_encode::models::bpe::Pair;
 
     impl BpeTrainer {
+        fn format_merge_token(&self, pair: Pair, id2w: &[CompactString]) -> CompactString {
+            let (a, b0) = (
+                id2w[pair.0 as usize].as_str(),
+                id2w[pair.1 as usize].as_str(),
+            );
+            let b = self
+                .continuing_subword_prefix
+                .as_deref()
+                .and_then(|p| b0.strip_prefix(p))
+                .unwrap_or(b0);
+            let mut out = CompactString::with_capacity(a.len() + b.len());
+            out.push_str(a);
+            out.push_str(b);
+            out
+        }
+
+        fn finish_parts(
+            &self,
+            id2w: Vec<CompactString>,
+            merges: Vec<(Pair, u32)>,
+        ) -> (Vocab, Merges, Vec<AddedToken>) {
+            let s = |id: u32| id2w[id as usize].to_string();
+            let merges = merges.into_iter().map(|(p, _)| (s(p.0), s(p.1))).collect();
+            let vocab = id2w
+                .into_iter()
+                .enumerate()
+                .map(|(i, t)| (t.into_string(), i as u32))
+                .collect();
+            (vocab, merges, self.special_tokens.clone())
+        }
         fn train_slice<S: AsRef<str>>(
             &self,
             entries: &[(S, u64)],
             init_wm: Option<u64>,
         ) -> Result<(Vocab, Merges, Vec<AddedToken>)> {
-            let words = entries.iter().map(|(w, c)| (w.as_ref(), 0, *c)).collect();
-            self.train_words(words, init_wm)
+            let slice = entries
+                .iter()
+                .map(|(w, c)| (CompactString::from(w.as_ref()), *c))
+                .collect();
+            let words = engine::Words(vec![slice]);
+            engine::train(self, &words, init_wm)
         }
     }
 
@@ -999,5 +817,171 @@ mod tests {
             BPE::from_config(cfg)
                 .unwrap_or_else(|e| panic!("BPE::from_config failed on seed {seed}: {e}"));
         }
+    }
+
+    #[test]
+    fn u32_slot_fallback_arena_compaction_and_serde_words_roundtrip() {
+        let mut entries: Vec<(String, u64)> = (0..40)
+            .map(|i| (format!("ab_cd_ef_{}_{}", i % 7, i % 5), (i % 6) + 1))
+            .collect();
+        entries.push(("xyzxyzxyz".repeat(4_000), 3));
+        let t_u16 = BpeTrainer::builder()
+            .show_progress(false)
+            .min_frequency(2)
+            .vocab_size(80)
+            .build();
+        let short_only = &entries[..40];
+        let t_u16_hi = BpeTrainer::builder()
+            .show_progress(false)
+            .min_frequency(2)
+            .vocab_size(32_767)
+            .build();
+        let t_u32_hi = BpeTrainer::builder()
+            .show_progress(false)
+            .min_frequency(2)
+            .vocab_size(33_000)
+            .build();
+        let r16 = t_u16_hi.train_slice(short_only, Some(4)).unwrap();
+        let r32 = t_u32_hi.train_slice(short_only, Some(4)).unwrap();
+        let oracle_short = strict_bpe_oracle(&t_u16_hi, short_only);
+        assert_eq!(r16, oracle_short);
+        assert_eq!(r32, oracle_short);
+
+        if !cfg!(miri) {
+            let r_long = t_u16.train_slice(&entries, Some(4)).unwrap();
+            let oracle_long = strict_bpe_oracle(&t_u16, &entries);
+            assert_eq!(r_long, oracle_long);
+        }
+
+        let docs: Vec<String> = (0..64)
+            .map(|i| format!("alpha beta_{} gamma_{} alpha_beta", i % 9, i % 4))
+            .collect();
+        let split = |s: &str| Ok(s.split_whitespace().map(str::to_owned).collect());
+        let mut tr = BpeTrainer::new(2, 48);
+        tr.show_progress = false;
+        tr.feed(docs.iter(), split).unwrap();
+        let map_entries: Vec<(String, u64)> = tr
+            .words
+            .0
+            .iter()
+            .flat_map(|b| b.iter().map(|(k, v)| (k.to_string(), *v)))
+            .collect();
+        let de_words = engine::Words::deserialize(serde::de::value::MapDeserializer::<
+            _,
+            serde::de::value::Error,
+        >::new(map_entries.into_iter()))
+        .unwrap();
+        let mut de = tr.clone();
+        de.words = de_words;
+        assert_eq!(tr, de);
+        assert_eq!(tr.train_vocab().unwrap(), de.train_vocab().unwrap());
+    }
+
+    #[test]
+    fn adversarial_hub_lookahead_and_four_gram_chains_match_oracle() {
+        let hub_alpha = ['a', 'b', 'c', '的', 'x'];
+        let seeds = if cfg!(miri) { 16u64 } else { 250u64 };
+        for seed in 0..seeds {
+            let mut st = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0xbf58_476d_1ce4_e5b9;
+            let mut next = || {
+                st ^= st >> 12;
+                st ^= st << 25;
+                st ^= st >> 27;
+                st.wrapping_mul(0x2545_f491_4f6c_dd1d)
+            };
+            let mut map = AHashMap::<String, u64>::new();
+            // Force heavy frequency ties, hub-character fan-out, and adjacent 4-gram bridges.
+            for _ in 0..64 {
+                let len = (next() % 9 + 2) as usize;
+                let w: String = (0..len)
+                    .map(|i| {
+                        if i % 2 == 1 && (next() & 3) != 0 {
+                            '的'
+                        } else {
+                            hub_alpha[(next() as usize) % hub_alpha.len()]
+                        }
+                    })
+                    .collect();
+                *map.entry(w).or_default() += ((next() % 4) + 1) * 5;
+            }
+            map.insert("abbc".into(), 20);
+            map.insert("axyc".into(), 20);
+            map.insert("abbcde".into(), 15);
+            map.insert("的的的".into(), 15);
+
+            let entries: Vec<(CompactString, u64)> =
+                map.into_iter().map(|(k, v)| (k.into(), v)).collect();
+            let mut b = BpeTrainer::builder()
+                .show_progress(false)
+                .vocab_size(60)
+                .min_frequency(1);
+            if seed % 3 == 1 {
+                b = b.continuing_subword_prefix("##".into());
+            } else if seed % 3 == 2 {
+                b = b.continuing_subword_prefix("a".into());
+            }
+            if seed % 4 == 0 {
+                b = b.max_token_length(Some(((seed % 5) + 2) as usize));
+            }
+            let trainer = b.build();
+            let expected = strict_bpe_oracle(&trainer, &entries);
+            let run_t = |n, wm| {
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(n)
+                    .build()
+                    .unwrap()
+                    .install(|| trainer.train_slice(&entries, wm).unwrap())
+            };
+            assert_eq!(
+                run_t(1, Some(1)),
+                expected,
+                "1t lookahead mismatch seed {seed}"
+            );
+            assert_eq!(
+                run_t(4, Some(32)),
+                expected,
+                "4t watermark+lookahead mismatch seed {seed}"
+            );
+        }
+    }
+
+    #[test]
+    fn dynamic_u16_to_u32_plane_promotion_across_32768_boundary() {
+        if cfg!(miri) {
+            return;
+        }
+        // 184 base characters (< 32,767 => starts in u16) forming 33,120 distinct 2-char pairs
+        // so training executes > 32,700 real merges across the 32,767 `u16 -> u32` promotion point.
+        let base_chars: Vec<char> = (0..184u32)
+            .map(|i| char::from_u32(0x0100 + i).unwrap())
+            .collect();
+        let mut entries = Vec::with_capacity(33_120);
+        for (i, &c0) in base_chars.iter().enumerate() {
+            for (j, &c1) in base_chars.iter().enumerate() {
+                if i != j && entries.len() < 33_120 {
+                    let mut s = String::with_capacity(6);
+                    s.push(c0);
+                    s.push(c1);
+                    entries.push((s, 2 + ((i * 7 + j * 3) % 11) as u64));
+                }
+            }
+        }
+        let trainer = BpeTrainer::builder()
+            .show_progress(false)
+            .min_frequency(2)
+            .vocab_size(32_900)
+            .build();
+        let run_t = |n| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(n)
+                .build()
+                .unwrap()
+                .install(|| trainer.train_slice(&entries, Some(8)).unwrap())
+        };
+        let (v1, m1, _) = run_t(1);
+        let (v4, m4, _) = run_t(4);
+        assert_eq!(v1.len(), 32_900);
+        assert_eq!(m1.len(), 32_900 - 184);
+        assert_eq!((v1, m1), (v4, m4));
     }
 }
